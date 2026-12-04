@@ -38,8 +38,8 @@ What is left, most useful first within each section.
   source at hand was a silent one. Nobody has heard it work.
 - Never tried: Fedora, an ARM64 host with KVM, a browser other than the one
   used for testing.
-- Router profile: its LAN bridge has no ports here. Give it a second network
-  card as `end1`, so a laptop can sit behind the router.
+- Router profile: its two access points (`router-ap-5g`, `router-ap-2g`)
+  fail without a Wi-Fi card and were not tried with the simulated one.
 
 ## Simulated hardware
 
@@ -99,12 +99,9 @@ the order it would be noticed. The ideas are untried unless they say so.
   (`flipperos-boot-menu`, `flipperos-installer-initramfs`) and could be
   started the same way. Switching profile from the device's menu was never
   tried here.
-- Profiles: Minimal is the one used. Router boots with three services
-  failing; Desktop, TV-Media-Box and No-Graphics were hardly looked at.
-- Port names: the device's Ethernet ports are `end0` and `end1`, QEMU's
-  cards are `eth0` and `eth1`. flipctl's own network lamps, the Router
-  profile and the Ethernet Tester app go by the device's names. Rename them
-  on the kernel command line or with a udev rule from `credentials()`.
+- Profiles: Minimal is the one used. Router was looked at as far as its
+  uplink and LAN bridge; Desktop, TV-Media-Box and No-Graphics hardly at
+  all.
 - USB host ports (USB-A, USB-C2): nothing can be plugged in. `dummy_hcd`
   takes `num=` for more ports than the one used as USB-C1; a second one
   with a gadget made here (a flash drive, a serial adapter, a keyboard)

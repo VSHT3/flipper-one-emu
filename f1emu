@@ -527,17 +527,19 @@ def credentials(pubkey):
     before polkit starts, which is the only time polkit looks there. Builds
     since December 2026 bring the same rule themselves.
 
-    The network profile is for the Router profile of the OS. Its own profile for
-    the uplink is tied to the device's WAN port by name, QEMU's card is called
-    eth0, and so it got no address and nothing could reach the guest. This
-    one asks for an address on eth0 whenever the OS has no profile of its own.
+    The udev rule gives QEMU's network card the name the device's first
+    Ethernet port has, end0. The OS goes by that name: its uplink profile is
+    tied to it, and so are the Router profile's services and flipctl's
+    network lamps. As eth0 the card had no profile of the OS's and got its
+    address from a stand-in. That stand-in stays, for an OS profile that has
+    none of its own for the port.
 
     On the kernel command line because this kernel has neither dmi-sysfs nor
     fw_cfg, the two channels systemd reads QEMU-supplied credentials from.
     """
     rule = ('polkit.addRule(function(action, subject) { if (subject.user == "user" && '
             'action.id.indexOf("org.freedesktop.NetworkManager.") == 0) return polkit.Result.YES; });')
-    wired = (r"[connection]\nid=f1emu uplink\ntype=ethernet\ninterface-name=eth0\nautoconnect-priority=-100\n"
+    wired = (r"[connection]\nid=f1emu uplink\ntype=ethernet\ninterface-name=end0\nautoconnect-priority=-100\n"
              r"[ipv4]\nmethod=auto\n[ipv6]\nmethod=auto\n")
     tmpfiles = (
         "d /home/user/.ssh 0700 user user -\n"
@@ -550,6 +552,7 @@ def credentials(pubkey):
     creds = {
         "ssh.authorized_keys.root": pubkey.encode(),
         "tmpfiles.extra": tmpfiles.encode(),
+        "udev.rules.10-f1emu": b'SUBSYSTEM=="net", ACTION=="add", DRIVERS=="virtio_net", KERNEL=="eth0", NAME="end0"\n',
         "systemd.unit-dropin.flipctl.service": (
             b"[Service]\nEnvironment=XDG_SEAT=\n"
             b"Environment=WLR_RENDERER=pixman FLIPCTL_NO_GPU=1 SDL_RENDER_DRIVER=software LIBGL_ALWAYS_SOFTWARE=1\n"
@@ -1287,8 +1290,8 @@ USB_STATES = {
 }
 SIM_STATE = r"""
 p=/sys/module/test_power/parameters
-echo eth0=$(cat /sys/class/net/eth0/carrier 2>/dev/null)
-echo eth1=$(cat /sys/class/net/eth1/carrier 2>/dev/null)
+echo eth0=$(cat /sys/class/net/end0/carrier 2>/dev/null)
+echo eth1=$(cat /sys/class/net/end1/carrier 2>/dev/null)
 echo wifi=$(cat /sys/class/net/wlan0/operstate 2>/dev/null)
 echo level=$(cat $p/battery_capacity 2>/dev/null)
 echo current=$(cat $p/battery_current 2>/dev/null)
@@ -1460,7 +1463,7 @@ def sim_state(inst):
         "radio": raw["radio"] != "1",
         # Which ports have an IPv4 address: a lamp breathes until its port has one.
         "addressed": {port: name in raw["addressed"].split(",")
-                      for port, name in (("eth0", "eth0"), ("eth1", "eth1"), ("wifi", "wlan0"))},
+                      for port, name in (("eth0", "end0"), ("eth1", "end1"), ("wifi", "wlan0"))},
         # The network the Flipper has joined, the ones around it, and the
         # address each plugged-in laptop got from the Flipper.
         "ssid": raw["ssid"] or None,

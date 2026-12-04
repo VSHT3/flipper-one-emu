@@ -216,7 +216,8 @@ the device's own Wi-Fi chip at its USB port, not for any Wi-Fi card.
   device-tree only and panics in `time_init` when ACPI tables are present.
 - The image is never modified. Each instance is a qcow2 overlay on top of it.
 - Guest changes are passed as systemd credentials on the kernel command line:
-  an SSH key, and a drop-in for `flipctl.service` that selects software
+  an SSH key, a udev rule that gives QEMU's network card the device's name
+  for it (`end0`), and a drop-in for `flipctl.service` that selects software
   rendering (and, for builds up to 2495, drops the missing `seat1`). Without
   the drop-in the menus work but apps do not start.
 - The address you open is a small local proxy in front of the device's web
@@ -231,14 +232,14 @@ the device's own Wi-Fi chip at its USB port, not for any Wi-Fi card.
   not through an emulated sound card. The microphone is off unless asked for;
   with `--mic` the guest gets a source it can record from, which was checked
   with a silent one only.
-- Without `sim`, there is no Wi-Fi, modem or battery. USB is never there:
-  the kernel has no driver for any USB controller QEMU can emulate. GPIO
-  cannot be simulated either: the kernel's `gpio-sim` needs the interrupt
-  simulator, which Flipper's kernel is built without and which cannot be
-  loaded as a module. Ethernet works through NAT.
-- The Router profile boots and answers. Its LAN side has nothing on it: the
-  second Ethernet port and the access points it wants do not exist here, so
-  three of its services fail at boot.
+- Without `sim`, there is no Wi-Fi, modem or battery. The USB host ports are
+  never there: the kernel has no driver for any USB controller QEMU can
+  emulate. USB-C1 exists only as the loopback port of `sim usb laptop`. The
+  GPIO port is not simulated. Ethernet works through NAT.
+- The Router profile boots and answers, and with `sim laptop on` the laptop
+  sits behind its LAN bridge and is online through it. Its access points
+  fail at boot without a Wi-Fi card; with the simulated one they were not
+  tried.
 - The vendor 6.1 kernel has no virtio drivers, so the mainline kernel is used.
 - Flipper publishes development builds several times a day and the image
   layout can change. Pin `build` in the config if a new one breaks.
