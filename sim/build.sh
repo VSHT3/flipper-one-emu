@@ -12,9 +12,14 @@ apt-get install -y -qq flex bison bc libssl-dev libelf-dev >/dev/null
 rm -rf /root/k /root/out
 mkdir -p /root/k /root/out
 cd /root/k
-curl -fsSL "https://github.com/flipperdevices/flipper-linux-kernel/archive/$SHA.tar.gz" | tar xz --strip-components=1
+# Into a file first, so curl can try again: GitHub answers 429 while it is
+# still packing the archive of a commit nobody asked for before, which the
+# kernel of a new image always is.
+curl -fsSL --retry 8 --retry-delay 20 -o /root/k.tar.gz "https://github.com/flipperdevices/flipper-linux-kernel/archive/$SHA.tar.gz"
+tar xzf /root/k.tar.gz --strip-components=1
+rm /root/k.tar.gz
 cp "/boot/config-$REL" .config
-scripts/config -m MAC80211_HWSIM -m TEST_POWER -m WWAN_HWSIM -m VETH -m DRM_VIRTIO_GPU -m VIRTIO_INPUT
+scripts/config -m MAC80211_HWSIM -m TEST_POWER -m WWAN_HWSIM -m VETH -m DRM_VIRTIO_GPU -m VIRTIO_INPUT -m USB_DUMMY_HCD
 make olddefconfig >/dev/null
 # The tarball has no git history, so the -g<commit> suffix has to be given back.
 make -j"$(nproc)" LOCALVERSION="-g$SHA" modules_prepare >/dev/null
@@ -22,6 +27,13 @@ make -j"$(nproc)" LOCALVERSION="-g$SHA" modules_prepare >/dev/null
 # Without the full kernel build there is no symbol list to check against; the
 # symbols exist in the running kernel, so missing ones are only warnings here.
 MODULES="drivers/net/wireless/virtual/mac80211_hwsim.ko drivers/power/supply/test_power.ko drivers/net/wwan/wwan_hwsim.ko
-  drivers/net/veth.ko drivers/gpu/drm/virtio/virtio-gpu.ko drivers/virtio/virtio_dma_buf.ko drivers/virtio/virtio_input.ko"
+  drivers/net/veth.ko drivers/gpu/drm/virtio/virtio-gpu.ko drivers/virtio/virtio_dma_buf.ko drivers/virtio/virtio_input.ko
+  drivers/usb/gadget/udc/dummy_hcd.ko"
 make -j"$(nproc)" LOCALVERSION="-g$SHA" KBUILD_MODPOST_WARN=1 $MODULES 2>&1 | grep -v 'modpost' || true
 cp $MODULES /root/out/
+# The project's own module (f1emu_sim.c, copied in beside this script), against the same tree.
+mkdir -p /root/f1emu_sim
+cp /root/f1emu_sim.c /root/f1emu_sim/
+echo 'obj-m := f1emu_sim.o' > /root/f1emu_sim/Makefile
+make -j"$(nproc)" LOCALVERSION="-g$SHA" KBUILD_MODPOST_WARN=1 M=/root/f1emu_sim modules 2>&1 | grep -v 'modpost' || true
+cp /root/f1emu_sim/f1emu_sim.ko /root/out/

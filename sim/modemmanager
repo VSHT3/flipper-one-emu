@@ -1,0 +1,394 @@
+#!/usr/bin/python3
+"""f1emu: a pretend ModemManager with one 5G modem in the M.2 slot.
+
+Since the 5G Modem app (flipctl-slint 7578a82) flipctl reads modems from
+ModemManager over D-Bus and no longer by running mmcli, so the stand-in has to
+be on the bus. The image has no D-Bus library for Python, hence the wire
+format by hand: only what answering ModemManager's objects takes.
+
+Runs as root, the one user the bus lets own ModemManager's name, after the
+real ModemManager has been stopped. The readings come from /run/f1emu/modem,
+which `f1emu sim modem` writes; a change is announced so flipctl reads again.
+
+The modem also does what the device's pages can ask of it: it goes off with
+the M.2 slot's radio switch (the rfkill of sim/f1emu_sim.c) or when
+NetworkManager disables it, and it restarts, gone from the bus for a few
+seconds, when told to or when the SIM selector (the GPIO of the same module)
+has moved.
+"""
+import glob
+import os
+import select
+import socket
+import struct
+import time
+
+BUS = "org.freedesktop.ModemManager1"
+ROOT = "/org/freedesktop/ModemManager1"
+SIM, BEARER = ROOT + "/SIM/0", ROOT + "/Bearer/0"
+I_MODEM = BUS + ".Modem"
+I_3GPP = I_MODEM + ".Modem3gpp"
+I_SIGNAL = I_MODEM + ".Signal"
+I_SIM = BUS + ".Sim"
+I_BEARER = BUS + ".Bearer"
+I_PROPS = "org.freedesktop.DBus.Properties"
+STATE = "/run/f1emu/modem"
+# The image's own ModemManager. flipctl works the signal bars out itself for
+# anything older than 1.26, from the RSRP window used in readings() below.
+VERSION = "1.24.0"
+# How long a restart keeps the modem off the bus. A real one takes about a minute.
+RESTART = 8
+
+CALL, RETURN, ERROR, SIGNAL = 1, 2, 3, 4
+SIZES = {"y": (1, "B"), "b": (4, "I"), "n": (2, "h"), "q": (2, "H"), "i": (4, "i"), "u": (4, "I"),
+         "x": (8, "q"), "t": (8, "Q"), "d": (8, "d")}
+
+
+def one(sig, at=0):
+    """Where the complete type starting at `at` ends."""
+    c = sig[at]
+    if c == "a":
+        return one(sig, at + 1)
+    if c in "({":
+        at += 1
+        while sig[at] not in ")}":
+            at = one(sig, at)
+    return at + 1
+
+
+def types(sig):
+    at = 0
+    while at < len(sig):
+        end = one(sig, at)
+        yield sig[at:end]
+        at = end
+
+
+def boundary(sig):
+    return SIZES[sig[0]][0] if sig[0] in SIZES else {"s": 4, "o": 4, "a": 4, "g": 1, "v": 1}.get(sig[0], 8)
+
+
+def put(out, sig, value):
+    """Append `value` as D-Bus type `sig`. A variant is a (signature, value) pair."""
+    out += bytes(-len(out) % boundary(sig))
+    c = sig[0]
+    if c in SIZES:
+        out += struct.pack("<" + SIZES[c][1], value)
+    elif c in "so":
+        raw = value.encode()
+        out += struct.pack("<I", len(raw)) + raw + b"\0"
+    elif c == "g":
+        out += bytes([len(value)]) + value.encode() + b"\0"
+    elif c == "v":
+        put(out, "g", value[0])
+        put(out, value[0], value[1])
+    elif c == "a":
+        item = sig[1:]
+        size_at = len(out)
+        out += bytes(4)
+        out += bytes(-len(out) % boundary(item))
+        start = len(out)
+        for entry in (value.items() if isinstance(value, dict) else value):
+            put(out, item, entry)
+        out[size_at:size_at + 4] = struct.pack("<I", len(out) - start)
+    else:
+        for part, field in zip(types(sig[1:-1]), value):
+            put(out, part, field)
+
+
+def get(raw, at, sig):
+    """Read one value of type `sig` at `at`: (value, where the next one starts)."""
+    at += -at % boundary(sig)
+    c = sig[0]
+    if c in SIZES:
+        size, code = SIZES[c]
+        return struct.unpack_from("<" + code, raw, at)[0], at + size
+    if c in "so":
+        size = struct.unpack_from("<I", raw, at)[0]
+        return raw[at + 4:at + 4 + size].decode(), at + 5 + size
+    if c == "g":
+        return raw[at + 1:at + 1 + raw[at]].decode(), at + 2 + raw[at]
+    if c == "v":
+        inner, at = get(raw, at, "g")
+        return get(raw, at, inner)
+    if c == "a":
+        size, at = get(raw, at, "u")
+        at += -at % boundary(sig[1:])
+        end, items = at + size, []
+        while at < end:
+            item, at = get(raw, at, sig[1:])
+            items.append(item)
+        return items, end
+    fields = []
+    for part in types(sig[1:-1]):
+        field, at = get(raw, at, part)
+        fields.append(field)
+    return fields, at
+
+
+def said(name, default):
+    try:
+        return open(f"{STATE}/{name}").read().strip() or default
+    except OSError:
+        return default
+
+
+def blocked():
+    """Whether the M.2 slot's radio switch is off."""
+    for switch in glob.glob("/sys/class/rfkill/rfkill*"):
+        try:
+            if open(switch + "/name").read().strip() == "M.2 WWAN":
+                return open(switch + "/soft").read().strip() == "1"
+        except OSError:
+            pass
+    return False
+
+
+def card():
+    """The card the SIM selector is on: the line is high for the SIM tray, low for the eSIM."""
+    try:
+        return "esim" if open("/sys/module/f1emu_sim/parameters/sim_sel").read().strip() == "0" else "physical"
+    except OSError:
+        return "physical"
+
+
+def radio():
+    """(5G rather than LTE, signal in percent, RSRP, RSRQ, SNR) as last set."""
+    signal = max(0, min(100, int(said("signal", "74"))))
+    # flipctl's bars are the RSRP between -125 and -75 dBm, so this is the RSRP
+    # that draws the signal asked for.
+    return said("tech", "5gnr") == "5gnr", signal, -125 + signal / 2, -11.0, round(signal / 4 - 3, 1)
+
+
+def readings():
+    """Every object and its properties, from what `f1emu sim modem` last set.
+
+    While the modem restarts there is no modem object, as on the real bus.
+    """
+    nr, signal, rsrp, rsrq, snr = radio()
+    on = enabled and not blocked()
+    levels = {"rsrp": ("d", rsrp), "rsrq": ("d", rsrq), "snr": ("d", snr)} if on else {}
+    esim = card() == "esim"
+    try:
+        counted = [int(open(f"/sys/class/net/wwan0/statistics/{n}_bytes").read()) for n in ("rx", "tx")]
+    except (OSError, ValueError):
+        counted = [0, 0]
+    objects = {
+        SIM: {I_SIM: {
+            "SimIdentifier": ("s", "8904903200000000017" if esim else "8900101000000000007"),
+            "Imsi": ("s", "001010000000017" if esim else "001010000000007"),
+            "OperatorIdentifier": ("s", "00101"),
+            "OperatorName": ("s", said("operator", "Test Network")),
+            "Eid": ("s", "89049032000000000000000000000017" if esim else ""),
+        }},
+        # The addresses of sim/cell.sh, which is the network behind wwan0.
+        BEARER: {I_BEARER: {
+            "Connected": ("b", on),
+            "Interface": ("s", "wwan0"),
+            "Properties": ("a{sv}", {"apn": ("s", "internet")}),
+            "Ip4Config": ("a{sv}", {"method": ("u", 2), "address": ("s", "10.64.12.7"), "prefix": ("u", 32),
+                                    "gateway": ("s", "10.64.12.8"), "dns1": ("s", "10.64.12.8"), "mtu": ("u", 1500)}),
+            "Ip6Config": ("a{sv}", {"method": ("u", 0)}),
+            "Stats": ("a{sv}", {"rx-bytes": ("t", counted[0]), "tx-bytes": ("t", counted[1]), "duration": ("u", 0)}),
+        }},
+    }
+    if time.monotonic() < away_until:
+        return objects
+    objects[modem_path()] = {
+        I_MODEM: {
+            # Flipper's own path of the M.2 slot, which is how flipctl names the port.
+            "Physdev": ("s", "/sys/devices/platform/soc/23400000.usb/xhci-hcd.0.auto/usb2/2-1/2-1.4"),
+            "Manufacturer": ("s", "Quectel"),
+            "Model": ("s", "RM520N-GL (sim)"),
+            "Revision": ("s", "RM520NGLAAR01A08M4G"),
+            "HardwareRevision": ("s", "RM520N-GL"),
+            "CarrierConfiguration": ("s", "ROW_Commercial"),
+            "CarrierConfigurationRevision": ("s", "0A010809"),
+            "EquipmentIdentifier": ("s", "860000000000000"),
+            "DeviceIdentifier": ("s", "f1emu"),
+            "Device": ("s", "/sys/devices/f1emu"),
+            # The plugin flipctl asks for per-antenna readings, see command().
+            "Plugin": ("s", "quectel"),
+            "PrimaryPort": ("s", "cdc-wdm0"),
+            "Ports": ("a(su)", [("cdc-wdm0", 6), ("wwan0", 2)]),
+            "Drivers": ("as", ["qmi_wwan"]),
+            "OwnNumbers": ("as", []),
+            # Connected, or disabled: what ModemManager leaves a modem in when its radio is off.
+            "State": ("i", 11 if on else 3),
+            "StateFailedReason": ("u", 0),
+            "PowerState": ("u", 3 if on else 2),
+            "UnlockRequired": ("u", 1),
+            "UnlockRetries": ("a{uu}", {2: 3, 4: 10}),
+            "AccessTechnologies": ("u", (1 << 15 if nr else 1 << 14) if on else 0),
+            "SignalQuality": ("(ub)", (signal if on else 0, on)),
+            "Sim": ("o", SIM),
+            "Bearers": ("ao", [BEARER]),
+        },
+        I_3GPP: {
+            "Imei": ("s", "860000000000000"),
+            "OperatorCode": ("s", "00101" if on else ""),
+            "OperatorName": ("s", said("operator", "Test Network") if on else ""),
+            "RegistrationState": ("u", 1 if on else 0),
+        },
+        I_SIGNAL: {
+            "Rate": ("u", rate),
+            "Lte": ("a{sv}", {} if nr or not on else levels | {"rssi": ("d", rsrp + 28)}),
+            "Nr5g": ("a{sv}", levels if nr else {}),
+            "Umts": ("a{sv}", {}),
+        },
+    }
+    return objects
+
+
+def modem_path():
+    return f"{ROOT}/Modem/{restarts}"
+
+
+def cells():
+    """The serving cell, for the page that names the band: band 78 on 5G, band 3 on LTE."""
+    nr, _, rsrp, rsrq, snr = radio()
+    if not enabled or blocked():
+        return []
+    cell = {"cell-type": ("u", 6 if nr else 5), "serving": ("b", True), "operator-id": ("s", "00101"),
+            "tac": ("s", "3039"), "ci": ("s", "192A7C3"), "physical-ci": ("s", "10F"),
+            "rsrp": ("d", rsrp), "rsrq": ("d", rsrq), "sinr": ("d", snr)}
+    cell["nrarfcn" if nr else "earfcn"] = ("u", 636666 if nr else 1300)
+    return [cell]
+
+
+def command(asked):
+    """Quectel's per-antenna commands, in the modem's words: four receive paths, each a little weaker."""
+    nr, _, rsrp, rsrq, snr = radio()
+    first = {"AT+QRSRP": rsrp, "AT+QRSRQ": rsrq, "AT+QSINR": snr}.get(asked.strip().upper())
+    if first is None or not enabled or blocked():
+        return ""
+    paths = ",".join(str(round(first) - step) for step in (0, 2, 5, 9))
+    return f"+{asked.strip().upper()[3:]}: {paths},{'NR5G' if nr else 'LTE'}"
+
+
+def restart():
+    """Leave the bus as a restarting modem does; the loop below brings it back under a new number."""
+    global away_until
+    if time.monotonic() >= away_until:
+        send(SIGNAL, {1: ("o", ROOT), 2: ("s", "org.freedesktop.DBus.ObjectManager"), 3: ("s", "InterfacesRemoved")},
+             "oas", (modem_path(), [I_MODEM, I_3GPP, I_SIGNAL]))
+    away_until = time.monotonic() + RESTART
+
+
+def send(kind, fields, sig="", body=()):
+    """One message onto the bus. `fields` are header fields by their number."""
+    global serial
+    serial += 1
+    payload = bytearray()
+    for part, value in zip(types(sig), body):
+        put(payload, part, value)
+    if sig:
+        fields = fields | {8: ("g", sig)}
+    out = bytearray(b"l" + bytes([kind, 1 if kind != CALL else 0, 1]) + struct.pack("<II", len(payload), serial))
+    put(out, "a(yv)", sorted(fields.items()))
+    out += bytes(-len(out) % 8)
+    bus.sendall(out + payload)
+
+
+def receive():
+    """The next message: (kind, header fields by number, body, its serial)."""
+    def exactly(count):
+        raw = b""
+        while len(raw) < count:
+            more = bus.recv(count - len(raw))
+            if not more:
+                raise SystemExit("the bus went away")
+            raw += more
+        return raw
+    start = exactly(16)
+    size, number, fields_size = struct.unpack_from("<III", start, 4)
+    raw = start + exactly(fields_size + -fields_size % 8 + size)
+    fields = dict(get(raw, 12, "a(yv)")[0])
+    return start[1], fields, raw[len(raw) - size:], number
+
+
+def answer(fields, body):
+    """Reply to one method call; None is ModemManager's own 'unsupported'."""
+    global rate, enabled
+    path, iface, member, sig = (fields.get(n, "") for n in (1, 2, 3, 8))
+    args = get(body, 0, f"({sig})")[0] if sig else []
+    state = readings()
+    modem = modem_path()
+    if member == "GetManagedObjects" and path == ROOT:
+        # Only modems are managed objects; the SIM and the bearer are asked for by path.
+        return "a{oa{sa{sv}}}", [{modem: state[modem]} if modem in state else {}]
+    if iface == I_PROPS and member == "GetAll" and path in state:
+        return "a{sv}", [state[path].get(args[0], {})]
+    if iface == I_PROPS and member == "Get":
+        if path == ROOT and args == [BUS, "Version"]:
+            return "v", [("s", VERSION)]
+        if path in state and args[1] in state[path].get(args[0], {}):
+            return "v", [state[path][args[0]][args[1]]]
+    if path != modem or modem not in state:
+        return ("", []) if member == "Ping" else None
+    if iface == I_SIGNAL and member == "Setup":
+        rate = args[0]
+        return "", []
+    if iface == I_MODEM and member == "GetCellInfo":
+        return "aa{sv}", [cells()]
+    if iface == I_MODEM and member == "Command":
+        return "s", [command(args[0])]
+    if iface == I_MODEM and member == "Enable":
+        enabled = bool(args[0])
+        return "", []
+    if iface == I_MODEM and member == "Reset":
+        restart()
+        return "", []
+    if iface == I_MODEM and member == "ListBearers":
+        return "ao", [[BEARER]]
+    return None
+
+
+bus = socket.socket(socket.AF_UNIX)
+bus.connect("/run/dbus/system_bus_socket")
+bus.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
+if not bus.recv(256).startswith(b"OK"):
+    raise SystemExit("the bus refused root")
+bus.sendall(b"BEGIN\r\n")
+serial, rate, enabled, restarts, away_until = 0, 0, True, 0, 0.0
+to_bus = {1: ("o", "/org/freedesktop/DBus"), 2: ("s", "org.freedesktop.DBus"), 6: ("s", "org.freedesktop.DBus")}
+send(CALL, to_bus | {3: ("s", "Hello")})
+# Take the name over from whoever has it, and never wait in a queue for it.
+send(CALL, to_bus | {3: ("s", "RequestName")}, "su", (BUS, 2 | 4))
+asked, told, fitted, checked = serial, None, card(), 0.0
+while True:
+    ready = select.select([bus], [], [], 1)[0]
+    if time.monotonic() - checked >= 1:
+        checked = time.monotonic()
+        if fitted != (fitted := card()):
+            # The modem reads its card when it starts, so a new card is a restart.
+            restart()
+        if away_until and time.monotonic() >= away_until:
+            away_until, restarts = 0.0, restarts + 1
+            send(SIGNAL, {1: ("o", ROOT), 2: ("s", "org.freedesktop.DBus.ObjectManager"), 3: ("s", "InterfacesAdded")},
+                 "oa{sa{sv}}", (modem_path(), readings()[modem_path()]))
+        now = readings().get(modem_path())
+        if now and told and now != told:
+            changed = {name: value for name, value in now[I_MODEM].items() if told[I_MODEM][name] != value}
+            # flipctl reads everything again on any signal from here, so one says it all.
+            send(SIGNAL, {1: ("o", modem_path()), 2: ("s", I_PROPS), 3: ("s", "PropertiesChanged")},
+                 "sa{sv}as", (I_MODEM, changed, []))
+        told = now
+    if not ready:
+        continue
+    kind, fields, body, number = receive()
+    if kind == ERROR and fields.get(5) == asked:
+        raise SystemExit("cannot take ModemManager's name: " + fields.get(4, ""))
+    if kind == RETURN and fields.get(5) == asked and get(body, 0, "u")[0] != 1:
+        raise SystemExit("ModemManager's name is taken; stop the real one first")
+    if kind != CALL:
+        continue
+    back = {5: ("u", number), 6: ("s", fields[7])}
+    try:
+        reply = answer(fields, body)
+    except (IndexError, KeyError, ValueError, struct.error):
+        reply = None
+    if reply:
+        send(RETURN, back, *reply)
+    else:
+        send(ERROR, back | {4: ("s", "org.freedesktop.DBus.Error.UnknownMethod")}, "s", ("not in the simulated modem",))

@@ -25,7 +25,7 @@ jobs:
           ./f1emu status
           ./f1emu ssh -- uname -a
           ./f1emu apps list
-          ./f1emu press view
+          ./f1emu press ok
           ./f1emu wait screen menu
           ./f1emu screen --json
           ./f1emu screenshot panel.png

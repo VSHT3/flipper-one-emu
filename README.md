@@ -140,17 +140,29 @@ inside a throwaway instance; that takes a few minutes and is cached.
   with the power flow, as a 22.9 Wh pack would; `--speed 60` makes that sixty
   times faster, `--speed 0` keeps the level where it is set. The level, a
   charger, or a device drawing power from the Flipper can be set; the OS
-  shows the matching power flow. `sim usb laptop` plugs in a computer: the OS
-  brings up its USB network link (`flipusb0`) and gives the laptop its
-  address, as it does on the real device. Sharing the internet over that
-  link is added by the simulator; the OS itself only provides the link.
-- **5G modem:** stand-ins for `mmcli`, `qmicli` and `nmcli` that answer the
-  Flipper's interface with made-up readings, and a pretend operator on the
+  shows the matching power flow. `sim usb laptop` plugs in a computer over
+  the kernel's loopback USB port (`dummy_hcd`): the OS puts its real USB
+  gadget on it, network link (`flipusb0`), serial console and MTP, and gives
+  the laptop its address, as it does on the real device. Sharing the
+  internet over that link is added by the simulator; the OS itself only
+  provides the link. The port is also what the USB apps need (USB Keyboard,
+  Audio Bridge, Device Bridge): while one holds it the laptop sees that
+  gadget instead and has no network. The laptop's end is a port of the same
+  kernel, so while it is plugged in the Flipper lists its own gadget as a
+  device (`lsusb`, USB Analyzer) and has the laptop's end of the serial
+  console as `/dev/ttyACM0`.
+- **5G modem:** a pretend ModemManager (`sim/modemmanager`) that takes the
+  real one's place on the bus and answers the Flipper's 5G Modem pages with
+  made-up readings, per-antenna ones included, and a pretend operator on the
   far end of `wwan0`: data sent through it reaches the internet (by way of
   the Flipper's own Ethernet), and the route is the last choice, as a
-  modem's is. The RSRP line shows `lte` instead of a number. The stand-in
-  prints what the real `qmicli` prints, so this looks like flipctl's
-  reading of it; unconfirmed without a real modem.
+  modem's is. The page's radio switch and SIM selector work: a small kernel
+  module (`sim/f1emu_sim.c`) is the M.2 slot's rfkill and the selector's
+  GPIO, and the modem restarts when the card changes. `sim modem --radio
+  off` and `--card esim` do the same from the PC. Builds from before
+  December 2026 read the modem by running `mmcli`, `qmicli` and `nmcli`
+  instead; those get stand-ins for the three, show `lte` on the RSRP line
+  instead of a number, and have neither switch.
 - **Laptop on ETH1:** a second machine on a virtual cable. The Flipper shares
   its connection with it, and `sim laptop run` runs commands on it.
 - **Video output:** every instance has a screen, a keyboard and a pointer on
@@ -165,8 +177,9 @@ plugs in with a click, USB-C1 asks what to plug in. The lights follow the
 simulated state:
 
 - ETH0, ETH1 and WI-FI light while their port has a link, in the colours
-  Flipper OS sets (`99-network-leds.rules` in its build scripts). The OS
-  does not drive LINK, which is left for apps, so it stays dark.
+  flipctl gives them, breathe until the port has an address and fade in and
+  out, with flipctl's default timings. LINK is held dark by the OS, so it
+  stays dark.
 - The power meter follows Flipper's own
   [power meter emulator](https://dev.repetren.com/power_meter_demo/), the
   reference for the firmware
@@ -179,9 +192,15 @@ simulated state:
 Tested in the page on build 2494, Minimal profile: every control of the
 column, live snapshots, factory reset, shut down, and mouse and keyboard
 reaching the guest's input devices. Not tested: the video output with the
-Desktop profile's session, and more than one browser.
+Desktop profile's session, and more than one browser. On build 2511 the
+simulators were checked on the device's own screens (Network menu, the 5G
+Modem pages with radio switch, SIM switch and antennas, status bar, USB
+Analyzer, USB Keyboard) and with `sim status`; in the page only that the
+layer loads and the lamps follow the state, not each control again.
 
 LoRa and the other radios are not simulated: nothing in the OS shows them.
+The Wi-Fi Scanner and Radio Detector apps find no Wi-Fi here: they look for
+the device's own Wi-Fi chip at its USB port, not for any Wi-Fi card.
 
 ## How it works
 
@@ -192,9 +211,9 @@ LoRa and the other radios are not simulated: nothing in the OS shows them.
   device-tree only and panics in `time_init` when ACPI tables are present.
 - The image is never modified. Each instance is a qcow2 overlay on top of it.
 - Guest changes are passed as systemd credentials on the kernel command line:
-  an SSH key, and a drop-in for `flipctl.service` that drops the missing
-  `seat1` and selects software rendering. Without the drop-in the menus work
-  but apps do not start.
+  an SSH key, and a drop-in for `flipctl.service` that selects software
+  rendering (and, for builds up to 2495, drops the missing `seat1`). Without
+  the drop-in the menus work but apps do not start.
 - The address you open is a small local proxy in front of the device's web
   page. It passes everything through and adds one script that redraws the
   256x144 panel at a whole multiple, so text stays even at any window size.

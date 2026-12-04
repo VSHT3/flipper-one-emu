@@ -514,16 +514,18 @@ def credentials(pubkey):
     """Adapt the guest through systemd credentials, so the image itself stays untouched.
 
     The SSH key lets `f1emu ssh` in. The drop-in is what makes hosted apps work:
-    QEMU has no Flipper panel, so seat1 never exists, the unit's login session is
-    refused, and without a session there is no runtime directory for the
-    compositor apps are drawn in. Dropping the seat gets a plain session; the
-    rest selects software rendering, as there is no GPU either.
+    there is no GPU, so it selects software rendering. Builds up to 2495 also
+    ran flipctl in a login session on seat1, the Flipper panel's, which QEMU
+    does not have: the session was refused, and with it went the runtime
+    directory of the compositor apps are drawn in. The empty seat gives those a
+    plain session; builds since late November 2026 run flipctl without a
+    session and ignore it.
 
-    A session without a seat is not a local one to polkit, which then refuses
-    flipctl the network settings: joining Wi-Fi from the device's menu fails
-    with "Not authorized to control networking". The rule gives that back. It
-    lives in /run, and is written before polkit starts, which is the only time
-    polkit looks there.
+    Without a local session polkit refuses flipctl the network settings:
+    joining Wi-Fi from the device's menu fails with "Not authorized to control
+    networking". The rule gives that back. It lives in /run, and is written
+    before polkit starts, which is the only time polkit looks there. Builds
+    since December 2026 bring the same rule themselves.
 
     The network profile is for the Router profile of the OS. Its own profile for
     the uplink is tied to the device's WAN port by name, QEMU's card is called
@@ -916,22 +918,37 @@ def cmd_press(a):
     press(inst, a.keys, a.hold, a.gap)
 
 
-def read_panel(inst, wait=3.0):
-    """One full frame from the device's own stream: (x, y, w, h) header, then 8-bit grey."""
+def read_panel(inst, wait=3.0, settle=0.25):
+    """One full frame from the device's own stream: (x, y, w, h) header, then 8-bit grey.
+
+    flipctl greets a viewer with the frame it last sent to anyone and sends
+    what the panel shows now right behind it. With nobody watching in between
+    the first can be a screen left long ago, so whatever follows within
+    `settle` seconds is drawn over it.
+    """
     canvas = bytearray(PANEL_W * PANEL_H)
-    covered = False
-    deadline = time.monotonic() + wait
+    address = urllib.parse.urlsplit(inst.url("stream"))
+    conn = http_client.HTTPConnection(address.netloc, timeout=wait + 5)
+    started, full_at = time.monotonic(), None
     try:
-        with urllib.request.urlopen(inst.url("stream"), timeout=wait + 5) as res:
-            while not covered and time.monotonic() < deadline:
-                x, y, w, h = struct.unpack("<4H", res.read(8))
-                data = res.read(w * h)
-                for row in range(h):
-                    canvas[(y + row) * PANEL_W + x:(y + row) * PANEL_W + x + w] = data[row * w:(row + 1) * w]
-                covered = w == PANEL_W and h == PANEL_H
-    except (OSError, struct.error) as e:
-        raise Fail(f"the device's remote view does not answer ({e})") from e
-    if not covered:
+        conn.request("GET", address.path)
+        sock = conn.sock
+        res = conn.getresponse()
+        while time.monotonic() < (started + wait if full_at is None else full_at + settle):
+            x, y, w, h = struct.unpack("<4H", res.read(8))
+            data = res.read(w * h)
+            for row in range(h):
+                canvas[(y + row) * PANEL_W + x:(y + row) * PANEL_W + x + w] = data[row * w:(row + 1) * w]
+            if full_at is None and w == PANEL_W and h == PANEL_H:
+                full_at = time.monotonic()
+                sock.settimeout(settle)
+    except (OSError, struct.error, http_client.HTTPException) as e:
+        # After a full frame this is the still screen: nothing more came.
+        if full_at is None:
+            raise Fail(f"the device's remote view does not answer ({e})") from e
+    finally:
+        conn.close()
+    if full_at is None:
         raise Fail("the device sent no full frame")
     return canvas
 
@@ -1254,6 +1271,10 @@ SIM_DIR = Path(__file__).resolve().parent / "sim"
 # What each simulator is made of: the kernel module that provides it.
 SIM_MODULES = {"wifi": "mac80211_hwsim", "battery": "test_power", "modem": "wwan_hwsim", "laptop": "veth"}
 VIDEO_MODULES = ("virtio_dma_buf", "virtio-gpu", "virtio_input")
+# Not tied to one simulator's switch: this project's own module (sim/f1emu_sim.c, the
+# M.2 slot's radio switch and SIM selector), and the kernel's loopback USB port, which
+# is the cable between the Flipper's USB-C1 and the laptop of `sim usb laptop`.
+OWN_MODULES = ("f1emu_sim", "dummy_hcd")
 SIM_DEFAULT = ("wifi", "battery", "modem")
 USB_STATES = {
     # What is in USB-C1: (mains, usb, battery status, battery current in µA; negative drains).
@@ -1280,6 +1301,9 @@ echo online=$(/usr/bin/nmcli -t -f CONNECTIVITY general 2>/dev/null)
 echo mods=$(lsmod | grep -oE '^(mac80211_hwsim|test_power|wwan_hwsim)' | tr '\n' ,)
 echo operator=$(cat /run/f1emu/modem/operator 2>/dev/null)
 echo tech=$(cat /run/f1emu/modem/tech 2>/dev/null)
+echo card=$(cat /sys/module/f1emu_sim/parameters/sim_sel 2>/dev/null)
+echo radio=$(cat "$(grep -lx 'M.2 WWAN' /sys/class/rfkill/rfkill*/name 2>/dev/null | sed 's/name$/soft/')" 2>/dev/null)
+echo addressed=$(ip -4 -o addr show 2>/dev/null | awk '{print $2}' | tr '\n' ,)
 echo ssid=$(iw dev wlan0 link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p')
 echo lap_eth1=$(ip netns exec laptop ip -4 -o addr show eth0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p')
 echo lap_usb=$(ip netns exec usblaptop ip -4 -o addr show usb0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p')
@@ -1306,7 +1330,7 @@ def sim_modules(inst):
     """
     state = inst.state
     out = BUILDS / f"{state['build']}-{state['variant']}" / "sim" / state["kernel"]
-    if all((out / f"{m}.ko").exists() for m in (*SIM_MODULES.values(), *VIDEO_MODULES)):
+    if all((out / f"{m}.ko").exists() for m in (*SIM_MODULES.values(), *VIDEO_MODULES, *OWN_MODULES)):
         return out
     say(f"Building the hardware simulators for kernel {state['kernel']} (once per kernel, a few minutes)")
     me = [sys.executable, os.path.abspath(__file__)]
@@ -1319,7 +1343,7 @@ def sim_modules(inst):
                   "--profile", state["profile"], "--kernel", state["kernel"], "--ephemeral", "--disk-size", "16G",
                   "--open", "none", "--no-audio", "--no-sim", "-m", "8192", "-c", str(min(16, os.cpu_count() or 1))])
         scp, target = builder.ssh_base("scp", root=True)
-        run(scp + [SIM_DIR / "build.sh", f"{target}:/root/build.sh"])
+        run(scp + [SIM_DIR / "build.sh", SIM_DIR / "f1emu_sim.c", f"{target}:/root/"])
         built = builder.ssh("bash /root/build.sh 2>&1", root=True, timeout=3600, check=False)
         if built.returncode:
             raise Fail("the simulators did not build:\n" + built.stdout[-1500:])
@@ -1353,10 +1377,11 @@ def sim_on(inst, kinds):
     inst.ssh("mountpoint -q /run/f1emu || { mkdir -p /run/f1emu && mount -t tmpfs -o exec,mode=755 tmpfs /run/f1emu; }; "
              "mkdir -p /run/f1emu/bin /run/f1emu/modem /run/f1emu/shims", root=True)
     scp, target = inst.ssh_base("scp", root=True)
-    run(scp + [*(modules / f"{m}.ko" for m in SIM_MODULES.values()),
+    run(scp + [*(modules / f"{m}.ko" for m in (*SIM_MODULES.values(), *OWN_MODULES)),
                *(SIM_DIR / f"{name}.sh" for name in ("wifi", "laptop", "usbpc", "battery", "cell")),
                f"{target}:/run/f1emu/"])
     run(scp + [*(SIM_DIR / name for name in ("mmcli", "qmicli", "nmcli")), f"{target}:/run/f1emu/shims/"])
+    run(scp + [SIM_DIR / "modemmanager", f"{target}:/run/f1emu/"])
     steps, restart = [], False
     loaded = inst.ssh("lsmod", root=True).stdout
     if "wifi" in kinds and "mac80211_hwsim" not in loaded:
@@ -1369,8 +1394,19 @@ def sim_on(inst, kinds):
                      "echo -125000 > /run/f1emu/cable_current && " + battery_clock(1))
         restart = True
     if "modem" in kinds and "wwan_hwsim" not in loaded:
-        steps.append("modprobe wwan && insmod /run/f1emu/wwan_hwsim.ko devices=1 && cp /run/f1emu/shims/* /run/f1emu/bin/ && "
-                     "sh /run/f1emu/cell.sh up")
+        # Builds until December 2026 read the modem by running mmcli and friends,
+        # later ones ask ModemManager on the bus. flipctl's binary says which.
+        # Those also have the SIM selector, which flipctl offers only on the
+        # board whose device tree says it is a Flipper One: the name is put in
+        # front of QEMU's. The selector itself is a GPIO of f1emu_sim.
+        steps.append("modprobe wwan && insmod /run/f1emu/wwan_hwsim.ko devices=1 && sh /run/f1emu/cell.sh up && "
+                     "modprobe rfkill && insmod /run/f1emu/f1emu_sim.ko && "
+                     "if grep -qa mmcli /usr/bin/flipctl; then cp /run/f1emu/shims/* /run/f1emu/bin/; "
+                     "else printf 'flipper,one-rev-f0b1c2\\0linux,dummy-virt\\0' > /run/f1emu/compatible && "
+                     "mount --bind /run/f1emu/compatible /sys/firmware/devicetree/base/compatible && "
+                     # Masked, not just stopped: the bus starts it again for the next caller.
+                     "systemctl mask --runtime --now ModemManager && "
+                     "(setsid /run/f1emu/modemmanager >/run/f1emu/modemmanager.log 2>&1 &); fi")
         restart = True
     if "laptop" in kinds:
         steps.append("{ ip netns list | grep -q '^laptop' || sh /run/f1emu/laptop.sh up; }")
@@ -1419,6 +1455,12 @@ def sim_state(inst):
         "video": raw["video"] == "1",
         "operator": raw["operator"] or "Test Network",
         "tech": raw["tech"] or "5gnr",
+        # The card the SIM selector is on, and whether the M.2 slot's radio switch is on.
+        "card": "esim" if raw["card"] == "0" else "physical",
+        "radio": raw["radio"] != "1",
+        # Which ports have an IPv4 address: a lamp breathes until its port has one.
+        "addressed": {port: name in raw["addressed"].split(",")
+                      for port, name in (("eth0", "eth0"), ("eth1", "eth1"), ("wifi", "wlan0"))},
         # The network the Flipper has joined, the ones around it, and the
         # address each plugged-in laptop got from the Flipper.
         "ssid": raw["ssid"] or None,
@@ -1509,10 +1551,15 @@ def cmd_sim(a):
             sets["operator"] = a.operator
         if a.tech:
             sets["tech"] = a.tech
-        if not sets:
-            raise Fail("give --signal, --operator or --tech")
-        done = inst.ssh("lsmod | grep -q '^wwan_hwsim' && " + " && ".join(
-            f"echo {shlex.quote(value)} > /run/f1emu/modem/{name}" for name, value in sets.items()), root=True, check=False)
+        steps = [f"echo {shlex.quote(value)} > /run/f1emu/modem/{name}" for name, value in sets.items()]
+        if a.card:
+            steps.append(f"echo {int(a.card == 'physical')} > /sys/module/f1emu_sim/parameters/sim_sel")
+        if a.radio:
+            steps.append("r=$(grep -lx 'M.2 WWAN' /sys/class/rfkill/rfkill*/name) && "
+                         f"echo {'0' if a.radio == 'on' else '1'} > \"${{r%name}}soft\"")
+        if not steps:
+            raise Fail("give --signal, --operator, --tech, --card or --radio")
+        done = inst.ssh("lsmod | grep -q '^wwan_hwsim' && " + " && ".join(steps), root=True, check=False)
         if done.returncode:
             raise Fail("the simulated modem is not loaded; run `f1emu sim on modem`")
         say("Modem set")
@@ -1542,7 +1589,7 @@ def cmd_sim(a):
             print(inst.ssh("/usr/bin/nmcli -t -f SSID,SIGNAL,SECURITY device wifi list | sed 's/^/           /'",
                            root=True).stdout.rstrip())
         print(f"battery  {'on, %d%%, USB-C: %s, time x%d' % (state['level'], state['cable'], state['speed']) if 'battery' in on else 'off'}")
-        print(f"modem    {'on, %s, %s, signal %d%%' % (state['operator'], state['tech'], state['signal']) if 'modem' in on else 'off'}")
+        print(f"modem    {'on, %s, %s, signal %d%%, %s SIM, radio %s' % (state['operator'], state['tech'], state['signal'], state['card'], 'on' if state['radio'] else 'off') if 'modem' in on else 'off'}")
         print(f"laptop   {'plugged into ETH1, ' + (state['laptops']['eth1'] or 'no address yet') if 'laptop' in on else 'off'}")
         return state
 
@@ -1706,7 +1753,7 @@ def cmd_viewer(a):
 # ---------- automation ----------
 
 def flipctl_log(inst, lines=400):
-    # By its name in the log, not by its unit: it runs in a login session.
+    # By its name in the log, not by its unit: up to build 2495 it ran in a login session.
     return inst.ssh(f"sudo -n journalctl -b -t flipctl -o cat --no-pager -n {lines}").stdout.splitlines()
 
 
@@ -1917,7 +1964,8 @@ def mcp_tools():
                   lambda p: ["start", *n(p), "--open", "none", *(["--sim", p["sim"]] if p.get("sim") else []),
                              *(["--ephemeral"] if p.get("ephemeral") else [])]),
         "stop": ("Shut an instance down.", name, [], lambda p: ["stop", *n(p)]),
-        "press": ("Press buttons of the device, in order. From the idle screen `view` opens the menu.",
+        "press": ("Press buttons of the device, in order. From the idle screen `ok` opens the menu "
+                  "(`view` on builds up to 2495).",
                   name | {"keys": {"type": "array", "items": {"type": "string", "enum": list(KEYS)}}}, ["keys"],
                   lambda p: ["press", *n(p), *p["keys"]]),
         "screen": ("What the device shows, as text: the screen's name, the last menu entry opened, the app in front. "
@@ -2104,6 +2152,8 @@ def main():
     s.add_argument("--signal", type=int, help="modem: signal quality 0-100")
     s.add_argument("--operator", help="modem: network name")
     s.add_argument("--tech", choices=("lte", "5gnr"), help="modem: access technology")
+    s.add_argument("--card", choices=("physical", "esim"), help="modem: the card the SIM selector is on; the modem restarts")
+    s.add_argument("--radio", choices=("on", "off"), help="modem: the M.2 slot's radio switch")
     s.add_argument("--seconds", type=int, default=15, help="pcap: how long to capture (default: 15)")
 
     s = add("log", cmd_log, "show the boot console log")

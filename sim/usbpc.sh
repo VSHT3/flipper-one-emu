@@ -1,27 +1,31 @@
 #!/bin/sh
-# f1emu: a pretend laptop on the Flipper's USB-C1 port. To the OS it looks like
-# the USB network link it makes when plugged into a computer (flipusb0), and
-# the OS's own settings give that computer an address. Sharing the Flipper's
-# internet over that link is this script's doing, not the OS's: it turns on
-# forwarding and points the laptop at the Flipper.
+# f1emu: a pretend laptop on the Flipper's USB-C1 port. The cable is the
+# kernel's loopback USB port (dummy_hcd): the OS puts its real gadget on it,
+# network link, serial console and MTP, as it does on the device, and what a
+# computer would see at the other end appears here. The network card of that
+# end is the laptop's (a network namespace); the OS's own settings give it an
+# address. Sharing the Flipper's internet over the link is this script's doing,
+# not the OS's: it turns on forwarding and points the laptop at the Flipper.
+#
+# The other end is on a USB port of this same kernel, so the Flipper also sees
+# its own gadget as a device plugged into it (lsusb, /dev/ttyACM0) for as long
+# as the laptop is plugged in.
 set -e
 D=/run/f1emu
+PORT=/sys/class/udc/dummy_udc.0
+RULE=/run/udev/rules.d/00-f1emu-usbpc.rules
 case "$1" in
   up)
     ip netns list | grep -q '^usblaptop' && exit 0
-    lsmod | grep -q '^veth' || insmod $D/veth.ko
+    # Whenever a network card shows up at the laptop's end it is the laptop's,
+    # not the Flipper's to configure: `card` below takes it. An app that puts a
+    # gadget of its own on the port (a keyboard, a sound card) takes the OS's
+    # away and with it the card, which comes back as a new one afterwards.
+    mkdir -p /run/udev/rules.d
+    echo 'SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="platform", KERNELS=="dummy_hcd.0", NAME="f1usbpc", ENV{NM_UNMANAGED}="1", RUN+="/usr/bin/systemd-run -q --no-block /bin/sh /run/f1emu/usbpc.sh card"' > $RULE
+    udevadm control --reload
     ip netns add usblaptop
-    ip link add flipusb0 type veth peer name usb0 netns usblaptop
     ip netns exec usblaptop ip link set lo up
-    # Always the same laptop: the OS hands out exactly one address on this link
-    # and remembers who has it, so a new stranger on every plug-in gets none.
-    ip netns exec usblaptop ip link set usb0 address 02:f1:e0:00:00:02
-    ip netns exec usblaptop ip link set usb0 up
-    # NetworkManager leaves virtual cables alone unless told otherwise; once it
-    # takes this one, the OS's own flipusb0 profile and DHCP service apply.
-    nmcli device set flipusb0 managed yes
-    # Not waited for: the laptop keeps asking for an address until it is up.
-    nmcli --wait 0 connection up flipusb0-static >/dev/null 2>&1 || true
     cat > $D/usbpc-dhcp.sh <<'S'
 #!/bin/sh
 case "$1" in bound|renew)
@@ -38,14 +42,42 @@ S
     nft add table ip f1emu
     nft 'add chain ip f1emu post { type nat hook postrouting priority 100 ; }'
     nft add rule ip f1emu post ip saddr 10.0.0.0/24 oifname != "flipusb0" masquerade
-    # Started detached: asked to go to the background by itself, it first sits
-    # through every retry, a minute, before it does.
-    setsid ip netns exec usblaptop busybox udhcpc -i usb0 -f -p $D/usbpc.pid -s $D/usbpc-dhcp.sh >/dev/null 2>&1 &
+    if [ -e $PORT ]; then
+      echo connect > $PORT/soft_connect
+    else
+      insmod $D/dummy_hcd.ko
+      # The OS gave up on its gadget at boot, for want of a port to put it on.
+      systemctl restart "$(systemctl list-unit-files 'usb-*gadget.service' --state=enabled --no-legend | cut -d' ' -f1 | head -1)"
+    fi
+    i=0
+    until ip netns exec usblaptop ip link show usb0 >/dev/null 2>&1; do
+      i=$((i + 1))
+      [ $i -lt 150 ] || { echo "the Flipper's USB network link did not reach the laptop"; exit 1; }
+      sleep 0.1
+    done
+    ;;
+  card)
+    # For a network card at the laptop's end of the cable. Started by udev as
+    # a unit of its own: udev's helpers may not enter a network namespace.
+    ip netns list | grep -q '^usblaptop' || exit 0
+    ip link set f1usbpc netns usblaptop name usb0
+    ip netns exec usblaptop ip link set usb0 up
+    i=0
+    until [ -e /sys/class/net/flipusb0 ] || [ $i -ge 50 ]; do i=$((i + 1)); sleep 0.1; done
+    # The gadget says "cable connected" once, when its own end comes up, and
+    # the laptop's card was not listening yet. Its end comes up once more.
+    ip link set flipusb0 down
+    ip link set flipusb0 up
+    systemctl stop f1emu-usbpc 2>/dev/null || true
+    systemd-run -q --unit f1emu-usbpc ip netns exec usblaptop busybox udhcpc -i usb0 -f -s $D/usbpc-dhcp.sh
     ;;
   down)
-    [ -f $D/usbpc.pid ] && kill "$(cat $D/usbpc.pid)" 2>/dev/null || true
+    rm -f $RULE
+    udevadm control --reload
+    systemctl stop f1emu-usbpc 2>/dev/null || true
     nft delete table ip f1emu 2>/dev/null || true
-    ip link del flipusb0 2>/dev/null || true
+    # Pulling the plug takes the laptop's card with it.
+    [ -e $PORT ] && echo disconnect > $PORT/soft_connect || true
     ip netns del usblaptop 2>/dev/null || true
     rm -rf /etc/netns/usblaptop
     ;;

@@ -15,6 +15,8 @@
   const W = 2048, H = 1080;
   const wrap = document.getElementById('wrap');
   const src = document.getElementById('panel');
+  // The device's page names its own icon; this is the emulator's.
+  document.querySelector('link[rel=icon]')?.setAttribute('href', 'favicon.ico');
   if (!wrap || !src) return;
 
   // The page stretches its 256x144 canvas with nearest-neighbour sampling, which
@@ -49,6 +51,12 @@
     #f1cables .cable.click:hover { filter: brightness(1.15); }
     #f1cables text { font: 500 24px system-ui, sans-serif; fill: #8A9099; }
     #f1leds .lamp { transition: fill .15s; }
+    /* The network lamps as flipctl draws them by default: a 1 s fade in, a 0.4 s
+       fade out, and with a link but no address a 2.5 s breath down to half. */
+    #f1leds .lamp.net { transition: fill .4s; }
+    #f1leds .lamp.net.lit { transition: fill 1s; }
+    #f1leds .breathe { animation: f1breathe 2.5s linear infinite; }
+    @keyframes f1breathe { 0%, 8%, 70%, 100% { opacity: .5 } 20% { opacity: .8 } 30% { opacity: 1 } 47% { opacity: .8 } }
     #f1leds .blink { animation: f1blink 1s steps(1) infinite; }
     @keyframes f1blink { 0% { opacity: 1 } 50% { opacity: .12 } }
 
@@ -524,12 +532,19 @@
                                      laptop: 'USB-C1 · laptop' }[cableIn] : '';
     labels.hdmi.textContent = state.video ? 'HDMI · screen' : '';
 
-    // Flipper OS lights each network lamp while its port has a link, steadily,
-    // in these colours (99-network-leds.rules in flipperone-linux-build-scripts).
-    // It leaves LINK alone: that one is for apps to use, so here it stays dark.
-    light(lamp.eth0, state.eth0 ? LIME : null);
-    light(lamp.eth1, state.eth1 ? LIME : null);
-    light(lamp.wifi, state.wifi === 'up' ? CYAN : null);
+    // flipctl lights each network lamp while its port has a link, in these
+    // colours, and breathes it until the port has an address (net_leds.rs in
+    // flipctl-slint; builds up to 2495 had the OS light them steadily with
+    // 99-network-leds.rules). LINK is held dark, so here it stays dark.
+    const net = (name, lit, color) => {
+      lamp[name].classList.add('net');
+      lamp[name].classList.toggle('lit', Boolean(lit));
+      lamp[name].classList.toggle('breathe', Boolean(lit && !state.addressed[name]));
+      light(lamp[name], lit ? color : null);
+    };
+    net('eth0', state.eth0, LIME);
+    net('eth1', state.eth1, LIME);
+    net('wifi', state.wifi === 'up', CYAN);
     light(lamp.link, null);
 
     // The power meter follows Flipper's own emulator of it, the reference for
