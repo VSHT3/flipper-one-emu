@@ -1,0 +1,151 @@
+name: cpu
+
+# Which `-cpu` boots the Flipper kernel on which QEMU. Every line of the plan is
+# booted many times by tools/cpu_boots.py, which counts the boots that hang and
+# shows where the guest's CPUs stand in one that does. The reason for it is the
+# comment on the CPU choice in qemu_command() of f1emu.
+on:
+  # The branch this was worked out on: its plan is the one below.
+  push:
+    branches: [orch/ci-cpu]
+  workflow_dispatch:
+    inputs:
+      plan:
+        description: "Lines (or ;-separated) of: where | -cpu | kernel arguments | options of cpu_boots.py. `where` lists `host` (the runner's own QEMU) and container images"
+        default: "host | default"
+      boots:
+        description: "Boots of each line"
+        default: "24"
+      timeout:
+        description: "Seconds a boot may take"
+        default: "120"
+      build:
+        description: "Flipper OS build (default: the newest)"
+
+env:
+  # Ubuntu 24.04 has QEMU 8.2, 24.10 has 9.0, 25.04 has 9.2, Debian 13 has 10.0,
+  # Ubuntu 25.10 has 10.1 and 26.04 has 10.2.
+  PLAN: |
+    host ubuntu:24.10 ubuntu:25.04 debian:trixie ubuntu:25.10 ubuntu:26.04 | max,pauth=off
+    host ubuntu:25.04 ubuntu:25.10 | cortex-a72
+    host | max
+    host | cortex-a76
+    host | neoverse-n1
+    host | neoverse-v1
+    host | neoverse-n2
+    host | max,pauth=off,lpa2=off
+    host | max,pauth=off,sve=off,sme=off
+    host | max,pauth=off | arm64.nolva
+    host | max,pauth=off | nokaslr
+    host | max,pauth=off | arm64.nomops
+    host | max,pauth=off | | -c 1
+  BOOTS: 12
+  TIMEOUT: 120
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: One job for every place and CPU of the plan
+        id: plan
+        env:
+          GIVEN: ${{ inputs.plan }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, os
+          jobs = []
+          for line in (os.environ["GIVEN"] or os.environ["PLAN"]).replace(";", "\n").splitlines():
+              if line.strip():
+                  where, cpu, append, options = ([part.strip() for part in line.split("|")] + ["", "", ""])[:4]
+                  jobs += [{"image": image, "cpu": cpu, "append": append, "options": options} for image in where.split()]
+          print("matrix=" + json.dumps(jobs))
+          EOF
+          # Every job boots the same build, also when a newer one comes out meanwhile.
+          echo "build=${BUILD:-$(./f1emu builds --remote --count 1 --json 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)[-1]["name"])')}" >> "$GITHUB_OUTPUT"
+          echo "XDG_DATA_HOME=$GITHUB_WORKSPACE/.data" >> "$GITHUB_ENV"
+          cat "$GITHUB_OUTPUT"
+      # Downloaded once and handed to the jobs, instead of twenty downloads from Flipper's server.
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: .data/flipper-one-emu/builds
+          key: flipper-os-${{ steps.plan.outputs.build }}
+      - name: Fetch the build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd btrfs-progs
+          ./f1emu fetch "${{ steps.plan.outputs.build }}"
+
+  boots:
+    needs: plan
+    name: ${{ matrix.image }} ${{ matrix.cpu }} ${{ matrix.append }} ${{ matrix.options }}
+    runs-on: ubuntu-24.04
+    # The runner's own QEMU, or that of another distribution: software emulation needs nothing of the host.
+    container: ${{ matrix.image != 'host' && matrix.image || '' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install requirements
+        run: |
+          # A container runs this as root and has no sudo.
+          sudo=$(command -v sudo || true)
+          # A release past its end of life is moved to another server.
+          $sudo apt-get update || {
+            $sudo sed -i -E 's#https?://(archive|security)\.ubuntu\.com#http://old-releases.ubuntu.com#' /etc/apt/sources.list.d/ubuntu.sources
+            $sudo apt-get update
+          }
+          $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y qemu-system-arm qemu-efi-aarch64 qemu-utils \
+            zstd btrfs-progs openssh-client python3 procps ca-certificates gdb-multiarch
+          echo "XDG_DATA_HOME=$GITHUB_WORKSPACE/.data" >> "$GITHUB_ENV"
+      - name: Say what this machine is
+        run: |
+          ./f1emu doctor
+          qemu-system-aarch64 --version | head -1
+          dpkg -s qemu-efi-aarch64 | grep Version
+          nproc; grep -m1 'model name' /proc/cpuinfo
+      - uses: actions/cache/restore@v6
+        with:
+          path: .data/flipper-one-emu/builds
+          key: flipper-os-${{ needs.plan.outputs.build }}
+      - name: Fetch the build
+        run: ./f1emu fetch "${{ needs.plan.outputs.build }}"
+      - name: Boot it again and again
+        env:
+          IMAGE: ${{ matrix.image }}
+          CPU: ${{ matrix.cpu }}
+          APPEND: ${{ matrix.append }}
+          OPTIONS: ${{ matrix.options }}
+          BUILD: ${{ needs.plan.outputs.build }}
+        run: |
+          tools/cpu_boots.py run --image "$IMAGE" --cpu "$CPU" --append "$APPEND" --build "$BUILD" \
+            --boots "${{ inputs.boots || env.BOOTS }}" --timeout "${{ inputs.timeout || env.TIMEOUT }}" --out out $OPTIONS
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: boots-${{ strategy.job-index }}
+          path: out
+          if-no-files-found: ignore
+
+  table:
+    needs: boots
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: boots-*
+          path: all
+      - name: The table
+        run: tools/cpu_boots.py table all
