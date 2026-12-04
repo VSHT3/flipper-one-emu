@@ -30,7 +30,9 @@ What is left, most useful first within each section.
   not isolated, and QEMU 9 and 10 were never tried; they get `cortex-a72`
   too, which boots about ten seconds slower than `max` does on QEMU 11.
 - The `simulators` CI job (builds the modules inside the runner's emulated
-  guest) has never run. It may need longer than the hour `sim on` allows.
+  guest) ran once, on 4 December 2026, and passed: 17 minutes for the build
+  on QEMU 8.2. It only loads the simulators and reads `sim status`; it does
+  not look at the device's screens.
 - Never run: `--display gtk`, `--open app`. Both open a window.
 - The microphone: the guest records from the PC's source, but the only
   source at hand was a silent one. Nobody has heard it work.
