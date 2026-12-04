@@ -7,9 +7,9 @@ D=/run/f1emu
 P=/sys/module/test_power/parameters
 SPEED=${1:-1}
 STEP=5
-# One percent of the pack, in microwatt-seconds. The pack holds 22.9 Wh
+# One percent of the pack, in microwatt-seconds. The pack holds 24 Wh
 # (docs.flipper.net/one/general/tech-specs).
-ONE=824400000
+ONE=864000000
 echo $$ > $D/battery.pid
 acc=0
 while sleep $STEP; do

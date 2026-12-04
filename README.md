@@ -124,6 +124,11 @@ mic = false         # give the guest this PC's microphone
 
 Data lives in `~/.local/share/flipper-one-emu`.
 
+The defaults are the base Flipper One: 4 GB of RAM and the eight cores of
+its RK3576. The device is also sold with 8 GB and with 16 GB (and 128 GB of
+storage instead of 64 GB): `-m 8192` or `-m 16384`, and `--disk-size 128G`
+when creating the instance.
+
 ## Simulated hardware
 
 `f1emu start --sim all`, or **Simulated hardware: turn on** in the remote
@@ -137,7 +142,7 @@ inside a throwaway instance; that takes a few minutes and is cached.
   pretend phone rejoins `Flipper Lab` every 40 seconds, so a capture always
   has a handshake in it.
 - **Battery and USB-C1:** a fake battery (`test_power`). It empties and fills
-  with the power flow, as a 22.9 Wh pack would; `--speed 60` makes that sixty
+  with the power flow, as the 24 Wh pack would; `--speed 60` makes that sixty
   times faster, `--speed 0` keeps the level where it is set. The level, a
   charger, or a device drawing power from the Flipper can be set; the OS
   shows the matching power flow. `sim usb laptop` plugs in a computer over
