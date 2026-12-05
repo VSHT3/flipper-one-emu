@@ -1278,32 +1278,68 @@ def video_png(inst):
         return Path(tmp.name).read_bytes()
 
 
+# A profile without a desktop gets the kernel's text console on the video output, with
+# the login prompt of tty1: something to see and to type into. The console starts on the
+# boot screen (ramfb, the first framebuffer) and stays there when a second one appears.
+# This udev rule moves every virtual terminal over to the video card's as soon as it is
+# there (FBIOPUT_CON2FBMAP, what `con2fbmap` does; the image has no such tool but has
+# Python). The kernel's own messages would be written across whatever terminal is shown,
+# every 40 seconds with the simulated Wi-Fi's phone around: they are sent to tty12
+# instead (TIOCL_SETKMSGREDIRECT, what `setlogcons` does), Alt+F12 shows them. The
+# panel is not in the console's way: flipctl draws into no framebuffer here, and of the
+# input devices it reads only the Flipper's own buttons, which it grabs.
+VIDEO_CONSOLE_RULE = "/etc/udev/rules.d/90-f1emu-video-console.rules"
+VIDEO_CONSOLE = (
+    'ACTION=="add", SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", ATTR{name}=="virtio_gpu*", '
+    '''RUN+="/usr/bin/python3 -c 'import fcntl, sys; fb = open(sys.argv[1]); n = int(sys.argv[2]).to_bytes(4, sys.byteorder); '''
+    '''[fcntl.ioctl(fb, 0x4610, vt.to_bytes(4, sys.byteorder) + n) for vt in range(1, 64)]; '''
+    '''fcntl.ioctl(open(sys.argv[3]), 0x541C, bytes((11, 12)))' $devnode %n /dev/tty12"\n''')
+
+
 def video_on(inst):
     """Install the display and input drivers, which Flipper OS does not ship.
 
     They go onto the instance's disk so that later boots load them before the
     desktop starts. The first time, the desktop is already waiting without a
-    screen and has to be restarted to notice.
+    screen and has to be restarted to notice. A profile without a desktop gets
+    the text console there instead (VIDEO_CONSOLE), by a rule on the same disk.
     """
-    if inst.ssh("test -e /dev/dri/card0", root=True, check=False).returncode == 0:
+    have = inst.ssh(f"[ ! -e /dev/dri/card0 ] || echo card; [ ! -e {VIDEO_CONSOLE_RULE} ] || echo console; "
+                    "for unit in sddm; do ! systemctl cat $unit >/dev/null 2>&1 || echo $unit; done",
+                    root=True).stdout.split()
+    desktop = "sddm" in have
+    if "card" in have and (desktop or "console" in have):
         return
-    try:
-        inst.qmp("qom-get", path="/machine/peripheral/video0", property="type")
-    except Fail as e:
-        raise Fail(f"instance '{inst.name}' was started by an older f1emu, without the video port; "
-                   "stop and start it") from e
-    modules = sim_modules(inst)
-    scp, target = inst.ssh_base("scp", root=True)
-    inst.ssh("mkdir -p /lib/modules/$(uname -r)/extra", root=True)
-    run(scp + [*(modules / f"{m}.ko" for m in VIDEO_MODULES), f"{target}:/lib/modules/{inst.state['kernel']}/extra/"])
-    # Only the profiles with a desktop have a display manager to wake up.
-    done = inst.ssh("depmod -a && modprobe virtio_dma_buf && modprobe virtio-gpu && modprobe virtio_input && "
-                    "if systemctl cat sddm >/dev/null 2>&1; then systemctl try-restart sddm && echo desktop; fi 2>&1",
-                    root=True, timeout=120, check=False)
+    steps = []
+    if "card" not in have:
+        try:
+            inst.qmp("qom-get", path="/machine/peripheral/video0", property="type")
+        except Fail as e:
+            raise Fail(f"instance '{inst.name}' was started by an older f1emu, without the video port; "
+                       "stop and start it") from e
+        modules = sim_modules(inst)
+        scp, target = inst.ssh_base("scp", root=True)
+        inst.ssh("mkdir -p /lib/modules/$(uname -r)/extra", root=True)
+        run(scp + [*(modules / f"{m}.ko" for m in VIDEO_MODULES), f"{target}:/lib/modules/{inst.state['kernel']}/extra/"])
+        steps.append("depmod -a")
+    if not desktop:
+        steps.append(f"printf %s {shlex.quote(VIDEO_CONSOLE)} > {VIDEO_CONSOLE_RULE} && udevadm control --reload")
+    # The drivers may be there already without the console: put on the disk by an f1emu from before it.
+    steps.append("udevadm trigger --action=add --subsystem-match=graphics" if "card" in have else
+                 "modprobe virtio_dma_buf && modprobe virtio-gpu && modprobe virtio_input")
+    steps.append("udevadm settle")
+    if desktop:
+        # Only the profiles with a desktop have a display manager to wake up.
+        steps.append("systemctl try-restart sddm")
+    else:
+        # The login prompt anew, on a clean screen: the console arrives with the boot's last
+        # lines and the drivers' own over it. Not under somebody who has logged in there.
+        steps.append("{ ! pgrep -t tty1 -x agetty >/dev/null || systemctl restart getty@tty1; }")
+    done = inst.ssh("{ " + " && ".join(steps) + "; } 2>&1", root=True, timeout=120, check=False)
     if done.returncode:
         raise Fail(done.stdout.strip()[-400:] or "the display driver did not load")
-    say("Video output is on; " + ("the desktop takes a minute or two to appear" if "desktop" in done.stdout else
-                                  "this profile has no desktop, so the screen stays dark until an app draws on it"))
+    say("Video output is on; " + ("the desktop takes a minute or two to appear" if desktop else
+                                  "this profile has no desktop, so it shows the text console (log in as user, password user)"))
 
 
 def storage_on(inst, sd, nvme):
