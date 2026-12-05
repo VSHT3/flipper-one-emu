@@ -1535,13 +1535,16 @@ def sim_on(inst, kinds):
         # Those also have the SIM selector, which flipctl offers only on the
         # board whose device tree says it is a Flipper One: the name is put in
         # front of QEMU's. The selector itself is a GPIO of f1emu_sim.
+        # NetworkManager sees only the modem on the bus, and makes its data
+        # connection itself; for the stand-in commands cell.sh sets the address.
         steps.append("modprobe wwan && insmod /run/f1emu/wwan_hwsim.ko devices=1 && sh /run/f1emu/cell.sh up && "
                      "modprobe rfkill && insmod /run/f1emu/f1emu_sim.ko && "
-                     "if grep -qa mmcli /usr/bin/flipctl; then cp /run/f1emu/shims/* /run/f1emu/bin/; "
+                     "if grep -qa mmcli /usr/bin/flipctl; then sh /run/f1emu/cell.sh static && "
+                     "cp /run/f1emu/shims/* /run/f1emu/bin/; "
                      "else printf 'flipper,one-rev-f0b1c2\\0linux,dummy-virt\\0' > /run/f1emu/compatible && "
                      "mount --bind /run/f1emu/compatible /sys/firmware/devicetree/base/compatible && "
                      # Masked, not just stopped: the bus starts it again for the next caller.
-                     "systemctl mask --runtime --now ModemManager && "
+                     "systemctl mask --runtime --now ModemManager && sh /run/f1emu/cell.sh profile && "
                      "(setsid /run/f1emu/modemmanager >/run/f1emu/modemmanager.log 2>&1 &); fi")
         restart = True
     if "laptop" in kinds:
@@ -1601,6 +1604,8 @@ def sim_state(inst):
         # The card the SIM selector is on, and whether the M.2 slot's radio switch is on.
         "card": "esim" if raw["card"] == "0" else "physical",
         "radio": raw["radio"] != "1",
+        # Whether the modem's data connection is up: NetworkManager has put its address on wwan0.
+        "data": "wwan0" in raw["addressed"].split(","),
         # Which ports have an IPv4 address: a lamp breathes until its port has one.
         "addressed": {port: name in raw["addressed"].split(",")
                       for port, name in (("eth0", "end0"), ("eth1", "end1"), ("wifi", "wlan0"))},
@@ -1881,7 +1886,7 @@ def cmd_sim(a):
         if "wifi" in on:
             print("\n".join("           " + line for line in wifi_table(state["networks"], state["ssid"])))
         print(f"battery  {'on, %d%%, USB-C: %s, time x%d' % (state['level'], state['cable'], state['speed']) if 'battery' in on else 'off'}")
-        print(f"modem    {'on, %s, %s, signal %d%%, %s SIM, radio %s' % (state['operator'], state['tech'], state['signal'], state['card'], 'on' if state['radio'] else 'off') if 'modem' in on else 'off'}")
+        print(f"modem    {'on, %s, %s, signal %d%%, %s SIM, radio %s, data %s' % (state['operator'], state['tech'], state['signal'], state['card'], 'on' if state['radio'] else 'off', 'up' if state['data'] else 'down') if 'modem' in on else 'off'}")
         print(f"laptop   {'plugged into ETH1, ' + (state['laptops']['eth1'] or 'no address yet') if 'laptop' in on else 'off'}")
         return state
 
