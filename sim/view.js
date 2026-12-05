@@ -420,16 +420,21 @@
   const usbText = el('span', { className: 'wide' });
   const usbRow = el('div', { className: 'row' }, usbText);
   const which = choice([['eth1', 'on ETH1'], ['usb', 'on USB-C1']], () => {});
-  const command = el('input', { type: 'text', value: 'ping -c 2 flipper.net', ariaLabel: 'Command to run on the laptop' });
-  const output = el('pre', { hidden: true });
-  const runIt = button('Run', () => job('Running on the laptop.', async () => {
-    output.textContent = (await post('f1emu/run', { laptop: which.value, command: command.value })).said || '(no output)';
-    output.hidden = false;
-  }));
-  command.addEventListener('keydown', e => { if (e.key === 'Enter') runIt.click(); });
-  const runRow = el('div', { className: 'row' }, command, runIt);
-  const whichRow = row('Run', which);
-  laptops.append(el('div', { className: 'row' }, eth1Text, eth1Plug), usbRow, whichRow, runRow, output);
+  // A shell on that laptop, in a terminal under the device (term.js). It replaced a
+  // row that ran one command at a time: whatever that did is typed here.
+  let closeTerminal = null;
+  const openIt = button('Open a terminal', async () => {
+    try {
+      const { openTerminal } = await import('./term.js');
+      closeTerminal?.();
+      closeTerminal = openTerminal(which.value, `Laptop on ${which.value === 'usb' ? 'USB-C1' : 'ETH1'}`,
+                                   () => { closeTerminal = null; });
+    } catch (e) {
+      note.textContent = 'The terminal did not load.';
+    }
+  });
+  const shellRow = row('Shell', which, openIt);
+  laptops.append(el('div', { className: 'row' }, eth1Text, eth1Plug), usbRow, shellRow);
 
   // ---------- the video output ----------
   // QEMU hands out a picture of the screen and takes mouse and keyboard events;
@@ -714,9 +719,8 @@
     which.options[0].disabled = !state.eth1;
     which.options[1].disabled = !usbLaptop;
     if (which.selectedOptions[0].disabled) which.value = state.eth1 ? 'eth1' : 'usb';
-    whichRow.hidden = !(state.eth1 && usbLaptop);
-    runRow.hidden = !(state.eth1 || usbLaptop);
-    if (runRow.hidden) output.hidden = true;
+    which.hidden = !(state.eth1 && usbLaptop);
+    shellRow.hidden = !(state.eth1 || usbLaptop);
     videoRow.hidden = Boolean(state.video);
     stage.hidden = !state.video;
   }

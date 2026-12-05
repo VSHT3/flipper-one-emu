@@ -11,6 +11,7 @@ and ssh on the host.
 import argparse
 import base64
 import contextlib
+import fcntl
 import gzip
 import hashlib
 import hmac
@@ -21,8 +22,10 @@ import ipaddress
 import json
 import os
 import platform
+import pty
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -32,9 +35,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
 import threading
 import time
 import tomllib
+import tty
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2026,11 +2031,94 @@ def board_state(raw):
 LAPTOPS = {"eth1": "laptop", "usb": "usblaptop"}     # port: the network namespace its laptop lives in
 
 
-def laptop_run(inst, port, command, timeout=30):
-    """Run a shell command on a plugged-in laptop; what it printed."""
-    done = inst.ssh(f"ip netns exec {LAPTOPS[port]} timeout {timeout} sh -c {shlex.quote(command)} 2>&1",
-                    root=True, timeout=timeout + 15, check=False)
-    return done.stdout
+# Python between the proxy and ssh, to make the terminal on its standard input the
+# controlling one of what it then becomes. That is how ssh hears of a new size, and how
+# the kernel hangs it up the moment the proxy lets go of the terminal, however the proxy
+# ends. Not `preexec_fn`: the proxy has threads.
+OWN_TERMINAL = "import os, sys; os.login_tty(0); os.execvp(sys.argv[1], sys.argv[1:])"
+
+
+class LaptopShell:
+    """An interactive shell on a plugged-in laptop, for the page's terminal.
+
+    ssh runs on a terminal of this PC; `master` is the end the proxy types into and
+    reads. The shell is bash without the Flipper's own settings, so that its prompt
+    says which machine this is; its history lasts as long as the guest runs.
+    """
+    def __init__(self, inst, port, rows, cols):
+        self.inst, self.space, self.why = inst, LAPTOPS[port], None
+        start = (f"command -v bash >/dev/null && PS1='laptop-{port}:\\w\\$ ' exec bash --norc --noprofile -i; "
+                 f"PS1='laptop-{port}# ' exec sh -i")
+        command = (f"exec ip netns exec {self.space} env TERM=xterm-256color LANG=C.UTF-8 "
+                   f"HISTFILE=/run/f1emu/history-{self.space} sh -c {shlex.quote(start)}")
+        base, target = inst.ssh_base(root=True)
+        self.master, slave = pty.openpty()
+        try:
+            # As ssh sets it a moment later; until then the terminal would echo what is typed.
+            tty.setraw(slave)
+            self.resize(rows, cols)
+            # No escape character: `~.` typed after Enter is the shell's, not ssh's.
+            self.ssh = subprocess.Popen([sys.executable, "-c", OWN_TERMINAL, *base, "-tt", "-e", "none",
+                                         "-o", "BatchMode=yes", target, command],
+                                        stdin=slave, stdout=slave, stderr=slave)
+        except BaseException:
+            os.close(self.master)
+            raise
+        finally:
+            os.close(slave)
+
+    def resize(self, rows, cols):
+        size = struct.pack("HHHH", min(max(int(rows), 2), 300), min(max(int(cols), 10), 1000), 0, 0)
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, size)
+
+    def type(self, data):
+        while data:
+            data = data[os.write(self.master, data):]
+
+    def end(self, why):
+        """Hang up. `why` is what the page is told, unless the shell was over already."""
+        self.why = self.why or why
+        self.ssh.terminate()
+
+    def ended(self):
+        """Why the shell is over, in words for the page."""
+        if not self.why:
+            try:
+                there = self.inst.ssh(f"[ -e /run/netns/{self.space} ]", root=True, timeout=10, check=False).returncode
+            except subprocess.TimeoutExpired:
+                there = 255
+            self.why = {0: "The shell ended.", 1: "The laptop was unplugged."}.get(there, "The Flipper does not answer.")
+        return self.why
+
+
+# WebSocket (RFC 6455), as much of it as the page's terminal needs.
+WS_KEY = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_TEXT, WS_BYTES, WS_CLOSE, WS_PING, WS_PONG = 1, 2, 8, 9, 10
+
+
+def ws_frame(kind, data=b""):
+    """A whole message as a server sends it."""
+    size = len(data)
+    head = bytes([size]) if size < 126 else b"\x7e" + size.to_bytes(2, "big") if size < 65536 else b"\x7f" + size.to_bytes(8, "big")
+    return bytes([0x80 | kind]) + head + data
+
+
+def ws_read(stream):
+    """The next frame from a browser as (kind, data); None once it is gone or sends what no browser would."""
+    head = stream.read(2)
+    # A browser hides every frame behind a mask; one without is not from a browser.
+    if len(head) < 2 or not head[1] & 0x80:
+        return None
+    size = head[1] & 0x7F
+    if size > 125:
+        size = int.from_bytes(stream.read(2 if size == 126 else 8), "big")
+    if size > 1 << 20:
+        return None
+    mask, data = stream.read(4), stream.read(size)
+    if len(data) < size:
+        return None
+    over = (mask * (size // 4 + 1))[:size]
+    return head[0] & 0x0F, (int.from_bytes(data, "big") ^ int.from_bytes(over, "big")).to_bytes(size, "big")
 
 
 def sim_pcap(inst, seconds, dest):
@@ -2277,6 +2365,9 @@ def cmd_viewer(a):
     # Guards `wait`: address -> when a guess from it is looked at again.
     trying = threading.Lock()
     wait = {}
+    # The page's terminals: laptop port -> the shell that has it, one each.
+    shells = {}
+    taking = threading.Lock()
 
     def signed(text):
         return hmac.new(bytes.fromhex(auth["secret"]), text.encode(), "sha256").hexdigest()
@@ -2415,6 +2506,81 @@ def cmd_viewer(a):
             self.end_headers()
             self.wfile.write(body)
 
+        def terminal(self):
+            """The page's terminal: a WebSocket with a shell on a laptop at its far end.
+
+            Bytes from the browser are typed into the shell, text is the terminal's new
+            size; bytes go back as the shell prints them. The closing frame says why it
+            is over. A second terminal for the same laptop takes it from the first.
+            """
+            asked = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            key, port = self.headers.get("Sec-WebSocket-Key"), asked["laptop"][0]
+            if self.command != "GET" or not key or (self.headers.get("Upgrade") or "").lower() != "websocket":
+                raise ValueError
+            shell = LaptopShell(inst, port, asked["rows"][0], asked["cols"][0])
+            sending = threading.Lock()
+
+            def send(kind, data=b""):
+                with sending:
+                    self.wfile.write(ws_frame(kind, data))
+
+            def printed():
+                try:
+                    while True:
+                        if not select.select([shell.master], [], [], 20)[0]:
+                            send(WS_PING)
+                            continue
+                        try:
+                            data = os.read(shell.master, 65536)
+                        except OSError:
+                            # Nothing holds the terminal's other end any more: ssh is gone.
+                            break
+                        send(WS_BYTES, data)
+                    send(WS_CLOSE, (1000).to_bytes(2, "big") + shell.ended().encode())
+                    self.connection.shutdown(socket.SHUT_WR)
+                except OSError:
+                    # The browser left first; the loop below has noticed, or will.
+                    pass
+
+            out = threading.Thread(target=printed, daemon=True)
+            try:
+                with taking:
+                    other, shells[port] = shells.get(port), shell
+                if other:
+                    other.end("This laptop's terminal was opened in another window.")
+                # Written out here: the handler would say HTTP/1.0, and a browser wants 1.1 for this.
+                accept = base64.b64encode(hashlib.sha1((key + WS_KEY).encode()).digest()).decode()
+                self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                  f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+                # A browser answers the pings of `printed` at once: one silent for this long is gone.
+                self.connection.settimeout(60)
+                out.start()
+                while frame := ws_read(self.rfile):
+                    kind, data = frame
+                    if kind == WS_CLOSE:
+                        break
+                    if kind == WS_PING:
+                        send(WS_PONG, data)
+                    elif kind == WS_TEXT:
+                        shell.resize(*json.loads(data))
+                    elif kind in (WS_BYTES, 0):
+                        shell.type(data)
+            except (OSError, ValueError, TypeError):
+                pass
+            finally:
+                shell.end("The terminal was closed.")
+                try:
+                    shell.ssh.wait(5)
+                except subprocess.TimeoutExpired:
+                    shell.ssh.kill()
+                    shell.ssh.wait()
+                if out.ident:
+                    out.join()
+                os.close(shell.master)
+                with taking:
+                    if shells.get(port) is shell:
+                        del shells[port]
+
         def own(self, path, body):
             asset = re.fullmatch(r"/f1emu/((?:cables/)?[\w-]+\.(js|json|png))", path)
             if path == "/favicon.ico":
@@ -2438,13 +2604,12 @@ def cmd_viewer(a):
                 with tempfile.NamedTemporaryFile(suffix=".pcap", dir=inst.dir) as tmp:
                     sim_pcap(inst, min(120, max(1, int(asked[0]))), tmp.name)
                     self.answer(Path(tmp.name).read_bytes(), "application/vnd.tcpdump.pcap")
+            elif path == "/f1emu/term":
+                self.terminal()
             elif self.command != "POST":
                 self.send_error(404)
             elif path == "/f1emu/do":
                 self.answer(do([str(x) for x in json.loads(body)["args"]]))
-            elif path == "/f1emu/run":
-                asked = json.loads(body)
-                self.answer({"ok": True, "said": laptop_run(inst, asked["laptop"], str(asked["command"])[:500])})
             elif path == "/f1emu/input":
                 # Mouse and keyboard for the video output, in QEMU's own wording.
                 events = json.loads(body)["events"]

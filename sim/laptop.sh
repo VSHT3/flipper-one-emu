@@ -44,7 +44,12 @@ S
     [ -f $D/udhcpc.pid ] && kill "$(cat $D/udhcpc.pid)" 2>/dev/null || true
     nmcli connection delete f1emu-laptop >/dev/null 2>&1 || true
     ip link del end1 2>/dev/null || true
+    # Whatever still runs on the laptop goes with it: the shell of the page's
+    # terminal, a `sim laptop run`. The namespace's name goes first, by which
+    # the terminal tells an unplugged laptop from a shell that was left.
+    pids=$(ip netns pids laptop 2>/dev/null) || true
     ip netns del laptop 2>/dev/null || true
+    [ -z "$pids" ] || kill -HUP $pids 2>/dev/null || true
     rm -rf /etc/netns/laptop
     ;;
 esac

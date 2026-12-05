@@ -82,7 +82,10 @@ S
     nft delete table ip f1emu 2>/dev/null || true
     # Pulling the plug takes the laptop's card with it.
     [ -e $PORT ] && echo disconnect > $PORT/soft_connect || true
+    # Whatever still runs on the laptop goes with it, as in laptop.sh.
+    pids=$(ip netns pids usblaptop 2>/dev/null) || true
     ip netns del usblaptop 2>/dev/null || true
+    [ -z "$pids" ] || kill -HUP $pids 2>/dev/null || true
     rm -rf /etc/netns/usblaptop
     ;;
 esac
