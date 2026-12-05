@@ -1,0 +1,60 @@
+#!/bin/sh
+# f1emu: stands in for the OS's boot-profile on the emulated Flipper.
+#
+# The device's menu (Settings, OS Profiles) starts another profile with
+# `boot-profile ENTRY`. The OS's tool then pivots into the profile if the
+# running device tree is the profile's own, and otherwise loads the profile's
+# kernel with its Rockchip device tree and jumps into it. QEMU's machine has a
+# device tree of its own, which names no board: the tool gives up ("the
+# running device tree names no board"), and a kernel given the Rockchip tree
+# would find none of QEMU's hardware.
+#
+# Here f1emu is the boot loader, so the request goes to it: one line on the
+# console says which profile and kernel, the OS shuts down, and f1emu starts
+# the instance again with that profile, as it was started last, simulators
+# included. Keep the line's wording, f1emu looks for it (BOOT_REQUEST).
+#
+# Only the request the menu makes is taken: one entry, or @PROFILE, on the
+# filesystem the OS runs from. Everything else (--dry-run, --arm, --disarm,
+# -d for a profile on a card, --image) goes to the OS's own tool, which
+# `f1emu start` kept as boot-profile.real.
+D=/run/f1emu
+[ $# = 1 ] || exec $D/boot-profile.real "$@"
+case "$1" in -*|*/*|*..*) exec $D/boot-profile.real "$@" ;; esac
+
+# In the words of the OS's tool: flipctl shows the last line on the panel.
+die() { echo "Error: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "Must run as root (use sudo)"
+
+case "$1" in
+  @*)
+    profile=${1#@}
+    version=
+    ;;
+  *)
+    # An entry's file carries its boot counter after the id: ID+3-0.conf.
+    entry=
+    for f in /boot/loader/entries/"${1%.conf}".conf /boot/loader/entries/"${1%.conf}"+*.conf; do
+      [ -f "$f" ] && entry=$f
+    done
+    [ -n "$entry" ] || die "No boot entry $1 on this filesystem"
+    profile=$(sed -n 's/^options[[:space:]].*rootflags=subvol=@\([^ ,]*\).*/\1/p' "$entry" | head -n1)
+    version=$(sed -n 's/^version[[:space:]]\{1,\}//p' "$entry" | head -n1)
+    [ -n "$profile" ] || die "boot entry ${entry##*/} mounts no subvolume"
+    ;;
+esac
+
+# f1emu hands QEMU a kernel it read out of the image the instance was made
+# from, so it can start what that image has and nothing made since: not a
+# profile cloned on the device, not a kernel that came with an update.
+if [ -n "$version" ]; then
+  grep -qxF "$profile $version" $D/profiles || die "f1emu has no kernel $version for @$profile"
+else
+  grep -q "^$profile " $D/profiles || die "f1emu has no kernel for @$profile"
+fi
+
+echo "f1emu: boot profile $profile $version" | tee /dev/hvc0 | logger -t f1emu
+sync
+systemctl poweroff
+# Not back to the menu: it would draw over the shutdown, as it would over a kexec.
+while :; do sleep 1; done
