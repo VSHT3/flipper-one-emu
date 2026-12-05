@@ -1700,6 +1700,17 @@ def sim_on(inst, kinds):
     steps, restart = [], False
     loaded = inst.ssh("lsmod; [ -e /dev/uinput ] && ! /run/f1emu/input status >/dev/null 2>&1 && echo input-wanted; true",
                       root=True).stdout
+    if "input-wanted" in loaded:
+        # The buttons and the touchpad, made with uinput under the names the MCU's driver
+        # gives them (sim/input). Like the LEDs they are the board's, whichever simulators are
+        # asked for. First, so that the flipctl still running finds the buttons while the rest
+        # loads and says so in its log (`buttons appeared`): started with them there it says
+        # nothing. udev has to hand them to the `input` group before flipctl is started again:
+        # it opens the touchpad then and never again. A kernel without uinput goes without
+        # them, and `press` keeps to flipctl's web page.
+        steps.append("{ rm -f /run/f1emu/input.sock; (setsid systemd-cat -t f1emu-input /run/f1emu/input daemon &); "
+                     "for i in $(seq 20); do [ -S /run/f1emu/input.sock ] && break; sleep 0.25; done; udevadm settle; }")
+        restart = True
     if "wifi" in kinds and "mac80211_hwsim" not in loaded:
         steps.append("sh /run/f1emu/wifi.sh")
         restart = True
@@ -1740,15 +1751,6 @@ def sim_on(inst, kinds):
                      "then /usr/local/bin/ext-gpio.sh || true; fi; } && udevadm settle && "
                      "{ [ ! -e /etc/udev/rules.d/99-network-leds.rules ] || [ ! -e /sys/class/leds/flipper-one:rgb:eth0 ] || "
                      "{ udevadm trigger --action=add --subsystem-match=net && udevadm settle; }; }")
-        restart = True
-    if "input-wanted" in loaded:
-        # The buttons and the touchpad, made with uinput under the names the MCU's driver
-        # gives them (sim/input). Like the LEDs they are the board's, whichever simulators are
-        # asked for. udev has to hand them to the `input` group before flipctl starts: it opens
-        # the touchpad then and never again. A kernel without uinput goes without them, and
-        # `press` keeps to flipctl's web page.
-        steps.append("{ rm -f /run/f1emu/input.sock; (setsid systemd-cat -t f1emu-input /run/f1emu/input daemon &); "
-                     "for i in $(seq 20); do [ -S /run/f1emu/input.sock ] && break; sleep 0.25; done; udevadm settle; }")
         restart = True
     if "laptop" in kinds:
         steps.append("{ ip netns list | grep -q '^laptop' || sh /run/f1emu/laptop.sh up; }")
