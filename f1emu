@@ -787,8 +787,8 @@ class MenuTerminal(threading.Thread):
 
     The kernel's log comes down the same line and would be written across the
     menu. It is kept off the terminal (console.log has it) and read instead:
-    it says which profile the menu starts, and when a start was refused, which
-    the menu itself shows on the panel only.
+    it says when a start was refused, which the menu itself shows on the panel
+    only. That it starts a profile the menu says on the line, as it leaves it.
     """
     LOG = re.compile(rb"(?<!\x1b)\[ *\d+\.\d{6}\] ([^\r\n]*)\r*\n")
     # Such a line that has only begun, at the end of what has arrived.
@@ -836,12 +836,12 @@ class MenuTerminal(threading.Thread):
                 for said in self.LOG.findall(held):
                     if refused := re.search(rb"boot menu +boot refused: (.*)", said):
                         self.refused = refused.group(1).decode(errors="replace")
-                    elif booting := re.search(rb"boot menu +boot (@\S+)", said):
-                        self.booting = booting.group(1).decode(errors="replace")
                 held = self.LOG.sub(b"", held)
                 # After a pause, what looked like the beginning of a log line was none.
                 begun = self.BEGUN.search(held) if new else None
                 show, held = (held[:begun.start()], held[begun.start():]) if begun else (held, b"")
+                if booting := not self.booting and re.search(rb"Booting ([^\r\n]+)", show):
+                    self.booting = booting.group(1).decode(errors="replace")
                 if self.shown and show:
                     full = show.rfind(b"\x1b[?1049h") > show.rfind(b"\x1b[?1049l") if b"\x1b[?1049" in show else full
                     os.write(screen, show)
