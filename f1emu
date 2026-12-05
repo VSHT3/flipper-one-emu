@@ -721,7 +721,9 @@ def start_auth(inst, listen, given, conf, same):
     to be printed, where it came from). `given` is --password: None, "" for any, or the text.
     `same` is `f1emu restart` asking for the one the instance had."""
     old = inst.state.get("auth")
-    password = given or str(conf["password"])
+    if not isinstance(conf["password"], str):
+        raise Fail(f"{CONFIG}: password must be text in quotes; leave the line out for no password")
+    password = given or conf["password"]
     if password:
         # The same password again keeps the browsers that are logged in.
         auth = old if old and page_auth_ok(old, password) else page_auth(password)
@@ -969,18 +971,23 @@ def cmd_start(a):
             video_on(inst)
         except (Fail, subprocess.TimeoutExpired) as e:
             warn(f"no video output: {e}")
-    with open(inst.dir / "viewer.log", "w") as log:
-        viewer = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_viewer", "-n", inst.name],
-                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-    # The address is printed and opened next: by then the proxy has to answer there, and
-    # not somebody else who took the port while the OS came up.
-    for _ in range(100):
-        if viewer.poll() is not None or "listening" in (inst.dir / "viewer.log").read_text():
+    # The proxy takes its port only now, and another emulator may have taken it while this
+    # OS came up. Then it moves to the next free one: the address printed below must be
+    # this instance's, the more so when it carries a password.
+    for _ in range(5):
+        with open(inst.dir / "viewer.log", "w") as log:
+            viewer = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_viewer", "-n", inst.name],
+                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        for _ in range(100):
+            if viewer.poll() is not None or "listening" in (inst.dir / "viewer.log").read_text():
+                break
+            time.sleep(0.1)
+        if viewer.poll() is None:
             break
-        time.sleep(0.1)
-    if viewer.poll() is not None:
-        warn(f"the remote view did not start, see {inst.dir / 'viewer.log'}; if port {opts['port']} was taken "
-             "meanwhile, stop this instance and start it again")
+        opts["port"] = free_port(listen, opts["port"] + 1, taken | {ssh_port, opts["guest_port"]})
+        inst.save(port=opts["port"])
+    else:
+        warn(f"the remote view did not start, see {inst.dir / 'viewer.log'}")
     shown = inst.view_url()
     about = {"generated": f"{password}  (generated; shown this once, `f1emu open` logs in without it)",
              "config": f"the one in {CONFIG}", "kept": "the same as before the restart"}.get(password_from)
