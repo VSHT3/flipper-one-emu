@@ -13,13 +13,16 @@ import base64
 import contextlib
 import gzip
 import hashlib
+import hmac
 import http.client as http_client
 import http.server as http_server
 import io
+import ipaddress
 import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -45,6 +48,8 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "fli
 BUILDS = DATA / "builds"
 INSTANCES = DATA / "instances"
 SSH_KEY = DATA / "ssh/id_ed25519"
+# In an instance's directory: the one-time key `f1emu open` logs a browser in with.
+VIEW_TICKET = "view-ticket"
 KEYS = ("up", "down", "left", "right", "ok", "back", "appsw", "esc", "view", "power", "edit", "run", "ptt")
 PANEL_W, PANEL_H = 256, 144
 AMBER = (0xFF, 0x82, 0x00)
@@ -72,6 +77,7 @@ DEFAULTS = {
     "port": 8899,
     "ssh_port": 2222,
     "listen": "127.0.0.1",
+    "password": "",
     "open": "browser",
     "boot_timeout": 300,
     "audio": True,
@@ -385,7 +391,12 @@ class Instance:
 
     def save(self, **changes):
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.state_file.write_text(json.dumps(self.state | changes, indent=1))
+        text = json.dumps(self.state | changes, indent=1)
+        # For the user alone: it holds what the page's password is checked against
+        # and the key its logins are signed with.
+        with open(os.open(self.state_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            os.fchmod(f.fileno(), 0o600)    # one written by an older f1emu was readable by all
+            f.write(text)
 
     def pid(self):
         try:
@@ -411,6 +422,16 @@ class Instance:
         """The address a person opens: the view proxy, which sharpens the panel."""
         host = self.state["listen"]
         return f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{self.state['port']}/{path}"
+
+    def login_url(self):
+        """The view's address for a browser this command starts: with a ticket in place of the
+        password, which the proxy takes once within a minute."""
+        if not self.state.get("auth"):
+            return self.view_url()
+        ticket = secrets.token_urlsafe(24)
+        with open(os.open(self.dir / VIEW_TICKET, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(ticket)
+        return self.view_url() + "?key=" + ticket
 
     def qmp(self, command, _timeout=10, **arguments):
         with socket.socket(socket.AF_UNIX) as s:
@@ -673,10 +694,68 @@ def wait_ready(inst, proc, timeout):
                f"and `f1emu screenshot --vt boot.png`, or stop it with `f1emu stop --force`.")
 
 
+def loopback(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
+
+
+def page_hash(password, salt):
+    # Slow on purpose: a guess at a chosen password costs a tenth of a second.
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200_000).hex()
+
+
+def page_auth(password):
+    """What an instance keeps of its page's password: enough to check one, not to read it back."""
+    salt = secrets.token_hex(16)
+    return {"salt": salt, "hash": page_hash(password, salt), "secret": secrets.token_hex(32)}
+
+
+def page_auth_ok(auth, password):
+    return hmac.compare_digest(page_hash(password, auth["salt"]), auth["hash"])
+
+
+def start_auth(inst, listen, given, conf):
+    """The password of the remote view for this start: (what to keep, the password if it is
+    to be printed, where it came from). `given` is --password: None, "" for any, or the text."""
+    old = inst.state.get("auth")
+    password = given or str(conf["password"])
+    if password:
+        # The same password again keeps the browsers that are logged in.
+        auth = old if old and page_auth_ok(old, password) else page_auth(password)
+        return auth, password if given else None, "given" if given else "config"
+    if given is None and loopback(listen):
+        return None, None, None
+    if given is None:
+        say(f"The remote view is shared on the network (--listen {listen}), so it gets a password")
+    if old:
+        return old, None, "kept"
+    password = secrets.token_urlsafe(9)
+    return page_auth(password), password, "generated"
+
+
+def public_args(args, password):
+    """The options of a start as kept for `restart`, without the password's text: a bare
+    --password then stands for the one the instance has."""
+    kept, value_next = [], False
+    for arg in args:
+        name = arg.split("=")[0]
+        if value_next and arg == password:
+            value_next = False
+        elif len(name) > 3 and "--password".startswith(name):   # argparse takes any unambiguous beginning
+            kept.append("--password")
+            value_next = "=" not in arg and bool(password)
+        else:
+            kept.append(arg)
+            value_next = False
+    return kept
+
+
 def open_view(inst, how):
-    url = inst.view_url()
     if how == "none":
         return
+    url = inst.login_url()
     if how == "app":
         for exe in ("chromium", "brave", "google-chrome-stable", "google-chrome", "vivaldi", "microsoft-edge"):
             if shutil.which(exe):
@@ -762,6 +841,8 @@ def cmd_start(a):
     inst = Instance(a.name)
     if inst.running():
         say(f"Instance '{inst.name}' is already running at {inst.view_url()}")
+        if a.password is not None:
+            warn("--password is taken when an instance starts; this one keeps what it has until `f1emu restart`")
         open_view(inst, a.open or conf["open"])
         return {"name": inst.name, "url": inst.view_url(), "ssh_port": inst.state["ssh_port"], "already_running": True}
     need("qemu-system-aarch64", "qemu-img", "ssh-keygen")
@@ -824,12 +905,14 @@ def cmd_start(a):
             opts |= state["machine"]
     inst.save(build=meta["name"], variant=meta["variant"], profile=entry["profile"], kernel=entry["version"],
               port=opts["port"], ssh_port=opts["ssh_port"], guest_port=opts["guest_port"], listen=listen,
-              ephemeral=a.ephemeral, start_args=a.start_args, ended=None,
+              ephemeral=a.ephemeral, start_args=public_args(a.start_args, a.password), ended=None,
               machine={key: opts[key] for key in ("memory", "cpus", "append", "network", "qemu_arg")})
     cmd = qemu_command(inst, meta, entry, boot, opts)
     if a.print_command:
         print(" ".join(f"'{c}'" if " " in c else c for c in cmd))
         return
+    auth, password, password_from = start_auth(inst, listen, a.password, conf)
+    inst.save(auth=auth)
     say(("Resuming" if resume else "Starting") + f" Flipper OS build {meta['name']}, profile {entry['profile']}, kernel {entry['version']}")
     if entry["profile"] != "Minimal" and not a.video:
         warn("this profile's desktop is on the video output; turn it on with --video or in the remote view")
@@ -888,13 +971,22 @@ def cmd_start(a):
     with open(inst.dir / "viewer.log", "w") as log:
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "_viewer", "-n", inst.name],
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-    print(f"    Remote view : {inst.view_url()}\n    App manager : {inst.view_url('apps')}\n"
+    shown = inst.view_url()
+    about = {"generated": f"{password}  (generated; shown this once, `f1emu open` logs in without it)",
+             "config": f"the one in {CONFIG}", "kept": "as set at an earlier start; `f1emu open` logs in without it, "
+             "--password TEXT sets another"}.get(password_from)
+    if password:
+        # One click or one message to somebody: the address logs in by itself.
+        shown += "?key=" + urllib.parse.quote(password, safe="")
+    print(f"    Remote view : {shown}\n" + (f"    Password    : {about}\n" if about else "")
+          + f"    App manager : {inst.view_url('apps')}\n"
           f"    Shell       : f1emu ssh{'' if inst.name == 'default' else ' -n ' + inst.name}")
     if opts["port"] != (a.port or conf["port"]):
         warn(f"port {a.port or conf['port']} was busy, using {opts['port']}")
     open_view(inst, a.open or conf["open"])
     return {"name": inst.name, "url": inst.view_url(), "ssh_port": opts["ssh_port"], "build": meta["name"],
-            "profile": entry["profile"], "kernel": entry["version"], "boot_seconds": round(took), "resumed": resume}
+            "profile": entry["profile"], "kernel": entry["version"], "boot_seconds": round(took), "resumed": resume,
+            **({"password": password} if password_from == "generated" else {})}
 
 
 def cmd_stop(a):
@@ -971,8 +1063,10 @@ def cmd_open(a):
     inst = Instance(a.name)
     inst.require_running()
     open_view(inst, a.how)
-    print(inst.view_url())
-    return {"url": inst.view_url()}
+    # Nothing was opened: the address is the result, so it is one that logs in.
+    url = inst.login_url() if a.how == "none" else inst.view_url()
+    print(url)
+    return {"url": url}
 
 
 def cmd_ssh(a):
@@ -1994,6 +2088,32 @@ def cmd_sim(a):
 
 # What the page may ask `f1emu sim` for.
 VIEW_ACTIONS = ("on", "battery", "modem", "usb", "laptop", "wifi")
+# Asked for by the proxy when the view has a password. Nothing of the password is in it.
+LOGIN_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">@AGAIN@
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flipper One Emulator</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #14171C;
+         font: 14px/1.4 system-ui, sans-serif; color: #8A9099; }
+  form { display: grid; gap: 12px; width: 260px; padding: 24px; background: #1A1E24;
+         border: 1px solid #2A2F37; border-radius: 8px; }
+  h1 { margin: 0; font-size: 15px; color: #fff; }
+  input, button { font: inherit; padding: 8px 10px; border-radius: 6px; }
+  input { color: #fff; background: #14171C; border: 1px solid #3A404A; }
+  button { color: #000; background: #FF8200; border: 0; cursor: pointer; }
+  p { margin: 0; color: #FF6B5E; }
+</style></head>
+<body><form method="post" action="/f1emu/login">
+<h1>Flipper One Emulator</h1>
+<label for="key">This remote view asks for a password.</label>
+<input id="key" name="key" type="password" autocomplete="current-password" autofocus required>
+<input type="hidden" name="to" value="@TO@">@NOTE@
+<button>Open</button>
+</form></body></html>
+"""
+# The address a `?key=` login sends the browser on to, see `Relay.admitted()`.
+ARRIVED = "logged-in"
 
 
 def cmd_viewer(a):
@@ -2006,6 +2126,54 @@ def cmd_viewer(a):
     lock = threading.Lock()
     # QEMU's monitor talks to one caller at a time.
     monitor = threading.Lock()
+    # The page's password, if it has one (`start_auth()`). A browser that logged in holds
+    # a cookie signed with auth["secret"]: no list of them is kept, so the threads have
+    # none to share and the proxy of the next start still knows them.
+    auth = state.get("auth")
+    # By port: a browser sends the cookies of one host to all of its ports.
+    cookie = f"f1emu{state['port']}"
+    ticket = inst.dir / VIEW_TICKET
+    # Guards `wait`: address -> when a guess from it is looked at again.
+    trying = threading.Lock()
+    wait = {}
+
+    def signed(text):
+        return hmac.new(bytes.fromhex(auth["secret"]), text.encode(), "sha256").hexdigest()
+
+    def session():
+        text = f"{int(time.time()) + 30 * 86400}.{secrets.token_hex(8)}"
+        return f"{text}.{signed(text)}"
+
+    def session_ok(cookies):
+        for item in (cookies or "").split(";"):
+            name, _, value = item.strip().partition("=")
+            text, _, mac = value.rpartition(".")
+            until = text.split(".")[0]
+            if (name == cookie and hmac.compare_digest(mac.encode(), signed(text).encode())
+                    and until.isdigit() and int(until) > time.time()):
+                return True
+        return False
+
+    def key_ok(key, who):
+        """Whether `key` logs in: the ticket of `f1emu open`, once, or the password."""
+        try:
+            if time.time() - ticket.stat().st_mtime < 60 and hmac.compare_digest(ticket.read_bytes(), key.encode()):
+                # Of two requests with the same ticket only one gets to remove it.
+                ticket.unlink()
+                return True
+        except OSError:
+            pass
+        # One check at a time, and none for a second after a wrong one from the same
+        # address: guessing stays slow and never takes more than one processor.
+        with trying:
+            if wait.get(who, 0) > time.monotonic():
+                return False
+            if page_auth_ok(auth, key):
+                return True
+            if len(wait) > 1000:
+                wait.clear()
+            wait[who] = time.monotonic() + 1
+            return False
 
     def sim_json():
         with lock:
@@ -2039,6 +2207,60 @@ def cmd_viewer(a):
         return {"ok": done.returncode == 0, "said": said[0]}
 
     class Relay(http_server.BaseHTTPRequestHandler):
+        # Behind a password the view is usually shared: a caller that sends nothing, or
+        # stopped taking the stream, does not keep its thread for ever.
+        timeout = 60 if auth else None
+
+        def go(self, to, session=None):
+            self.send_response(303)
+            self.send_header("Location", to)
+            if session:
+                self.send_header("Set-Cookie", f"{cookie}={session}; Path=/; HttpOnly; SameSite=Strict")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def login(self, to, note="", again=False):
+            page = (LOGIN_PAGE.replace("@TO@", to).replace("@NOTE@", f"\n<p>{note}</p>" if note else "")
+                    .replace("@AGAIN@", f'\n<meta http-equiv="refresh" content="0;url={to}">' if again else ""))
+            self.answer(page.encode(), "text/html; charset=utf-8", 401)
+
+        def admitted(self, path):
+            """With a password on the view: whether this request may pass. One that may not
+            is answered here: logged in and sent on, or 401 (with the login page for a GET)."""
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+            who = self.client_address[0]
+            # `to` goes into the login page and into Location.
+            to = path if re.fullmatch(r"/(?!/)[\w./-]*", path) else "/"
+            if self.command == "GET" and "key" in query:
+                if key_ok(query["key"][0], who):
+                    # Not straight to the page: after a click on a link in another website
+                    # the browser follows a redirect without this SameSite=Strict cookie.
+                    # ARRIVED is answered with a redirect to the page if the cookie came,
+                    # else with a login page that goes there by itself, which sends it.
+                    self.go(f"{to}?{ARRIVED}", session())
+                else:
+                    self.login(to, "That is not the password.")
+            elif self.command == "POST" and path == "/f1emu/login":
+                size = min(4096, int(self.headers.get("Content-Length") or 0))
+                form = urllib.parse.parse_qs(self.rfile.read(size).decode(errors="replace"))
+                to = form.get("to", ["/"])[0]
+                to = to if re.fullmatch(r"/(?!/)[\w./-]*", to) else "/"
+                if key_ok(form.get("key", [""])[0], who):
+                    self.go(to, session())
+                else:
+                    self.login(to, "That is not the password.")
+            elif not session_ok(self.headers.get("Cookie")):
+                if self.command == "GET":
+                    self.login(to, again=ARRIVED in query)
+                else:
+                    self.answer(b"This remote view asks for a password; log in first.\n", "text/plain", 401)
+            elif ARRIVED in query:
+                self.go(to)
+            else:
+                return True
+            return False
+
         def answer(self, body, kind="application/json", status=200):
             if not isinstance(body, bytes):
                 body = json.dumps(body).encode()
@@ -2091,8 +2313,10 @@ def cmd_viewer(a):
                 self.send_error(404)
 
         def relay(self):
-            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or None
             path = self.path.split("?")[0]
+            if auth and not self.admitted(path):
+                return
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or None
             if path.startswith("/f1emu/") or path == "/favicon.ico":
                 # The page's own requests come from this address. Anything else is
                 # another website open in the same browser, reaching for the emulator.
@@ -2493,6 +2717,8 @@ def main():
     s.add_argument("-p", "--port", type=int, help=f"host port of the remote view (default: {DEFAULTS['port']})")
     s.add_argument("--ssh-port", type=int, help=f"host port of the guest's SSH (default: {DEFAULTS['ssh_port']})")
     s.add_argument("--listen", help="address the remote view binds to; 0.0.0.0 shares it on your network")
+    s.add_argument("--password", nargs="?", const="", metavar="TEXT", help="ask for this password before showing the "
+                   "remote view; without TEXT one is made up and printed. A shared view (--listen) always has one")
     s.add_argument("--forward", action="append", default=[], metavar="HOST:GUEST[/udp]", help="forward one more port (repeatable)")
     s.add_argument("--no-network", action="store_true", help="cut the guest off from the internet")
     s.add_argument("--no-audio", action="store_true", help="do not connect the guest's sound to this PC")

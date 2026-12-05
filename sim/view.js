@@ -696,6 +696,8 @@
     if (busy) return;
     try {
       const res = await fetch('f1emu/state', { cache: 'no-store' });
+      // The view has a password and this browser's login ran out: off to the login page.
+      if (res.status === 401) return location.reload();
       const next = await res.json();
       // Back after a restart: the device's page has to connect afresh too.
       if (away && leaving) location.reload();
