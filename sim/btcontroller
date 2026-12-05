@@ -1,0 +1,501 @@
+#!/usr/bin/python3
+"""f1emu: a pretend Bluetooth controller behind the kernel's virtual HCI device.
+
+hci_vhci gives the OS an adapter (hci0, with its rfkill switch) whose radio is
+whoever holds /dev/vhci open: the HCI commands the kernel sends are read from
+there, and what is written back are the controller's events. BlueZ's own
+emulator, btvirt, is not in the image, so this is the controller: a dual-mode
+one of Bluetooth 4.2 that answers what the kernel and bluetoothd ask of one to
+bring the adapter up, scan, be visible and advertise.
+
+Around it are three devices that exist only here: a keyboard and a heart rate
+strap that advertise (Low Energy), and headphones that answer an inquiry
+(BR/EDR). A scan finds them. None of them can be connected to: the keyboard
+and the strap fail the attempt after a second, as a device that has just gone
+out of range does, and the headphones do not answer the page. Nothing connects
+to the Flipper either, so what it advertises is only noted.
+
+What the host has the radio doing is kept in /run/f1emu/bluetooth, which
+`f1emu sim status` reads. The adapter is there for as long as this runs.
+"""
+import heapq
+import os
+import random
+import select
+import struct
+import time
+
+VHCI = "/dev/vhci"
+STATE = "/run/f1emu/bluetooth"
+# Not an address anybody was given: the first byte says locally administered.
+ADDRESS = "02:F1:E0:00:00:00"
+OK = b"\x00"
+# HCI error codes used below.
+UNKNOWN_COMMAND, NO_CONNECTION, PAGE_TIMEOUT, DISALLOWED, INVALID, NOT_ESTABLISHED = 0x01, 0x02, 0x04, 0x0C, 0x12, 0x3E
+# LMP features: encryption, role switch; RSSI with inquiry results; LE; extended
+# inquiry response, LE and BR/EDR at once, Secure Simple Pairing; inquiry TX power,
+# extended features. Each one claimed makes the kernel send more at start, so only
+# what is answered below.
+FEATURES = bytes((0x24, 0x00, 0x00, 0x40, 0x40, 0x00, 0x0B, 0x82))
+LE_FEATURES = bytes((0x01, 0, 0, 0, 0, 0, 0, 0))            # LE encryption
+LE_STATES = bytes((0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x03, 0, 0))   # every combination of 4.2
+GIAC = bytes((0x33, 0x8B, 0x9E))
+
+
+def bdaddr(text):
+    """An address as HCI carries it: the six bytes, last first."""
+    return bytes.fromhex(text.replace(":", ""))[::-1]
+
+
+def ad(kind, data):
+    """One field of advertising data or of an extended inquiry response."""
+    return bytes((len(data) + 1, kind)) + data
+
+
+def local_name(data):
+    """The name in advertising data, or nothing."""
+    while len(data) > 1 and data[0]:
+        if data[1] in (0x08, 0x09):
+            return data[2:1 + data[0]].decode("utf-8", "replace")
+        data = data[1 + data[0]:]
+    return ""
+
+
+# The Low Energy devices: static random addresses (the first two bits set), what each
+# advertises and what it adds when an active scan asks. Flags 0x06 is discoverable, Low
+# Energy only; 0x03 lists services (HID and battery; heart rate), 0x19 is the appearance
+# (keyboard; heart rate belt), 0x09 the name, 0x0A the transmit power.
+LE_DEVICES = (
+    {"address": "F1:E0:00:00:00:01", "name": "Simulated Keyboard", "rssi": -48,
+     "adv": ad(0x01, b"\x06") + ad(0x19, b"\xc1\x03") + ad(0x03, b"\x12\x18\x0f\x18"),
+     "rsp": ad(0x09, b"Simulated Keyboard")},
+    {"address": "F1:E0:00:00:00:02", "name": "Simulated Heart Rate", "rssi": -67,
+     "adv": ad(0x01, b"\x06") + ad(0x03, b"\x0d\x18") + ad(0x09, b"Simulated Heart Rate"),
+     "rsp": ad(0x19, b"\x41\x03") + ad(0x0A, b"\x00")},
+)
+# The BR/EDR one: class audio, headphones; in its inquiry response its name, the audio
+# sink, remote control and hands-free services, and its transmit power.
+BREDR_DEVICES = (
+    {"address": "02:F1:E0:00:00:03", "name": "Simulated Headphones", "rssi": -59, "class": 0x240418,
+     "eir": ad(0x09, b"Simulated Headphones") + ad(0x03, b"\x0b\x11\x0e\x11\x1e\x11") + ad(0x0A, b"\x04")},
+)
+
+# What the host writes and reads back, and what a controller holds of it after a reset:
+# (opcode to read, opcode to write, value). A value is kept as written; the answer to a
+# read is that value after the status.
+SETTINGS = {
+    "link policy": (0x080E, 0x080F, bytes(2)),
+    "name": (0x0C14, 0x0C13, bytes(248)),
+    "connection accept timeout": (0x0C15, 0x0C16, struct.pack("<H", 0x1F40)),
+    "page timeout": (0x0C17, 0x0C18, struct.pack("<H", 0x2000)),
+    "scan enable": (0x0C19, 0x0C1A, bytes(1)),
+    "page scan activity": (0x0C1B, 0x0C1C, struct.pack("<HH", 0x0800, 0x0012)),
+    "inquiry scan activity": (0x0C1D, 0x0C1E, struct.pack("<HH", 0x1000, 0x0012)),
+    "authentication": (0x0C1F, 0x0C20, bytes(1)),
+    "class": (0x0C23, 0x0C24, bytes(3)),
+    "voice setting": (0x0C25, 0x0C26, struct.pack("<H", 0x0060)),
+    "inquiry access codes": (0x0C39, 0x0C3A, b"\x01" + GIAC),
+    "inquiry mode": (0x0C44, 0x0C45, bytes(1)),
+    "page scan type": (0x0C46, 0x0C47, bytes(1)),
+    "inquiry response": (0x0C51, 0x0C52, bytes(241)),
+    "simple pairing": (0x0C55, 0x0C56, bytes(1)),
+    "inquiry power": (0x0C58, 0x0C59, bytes(1)),
+    "le host": (0x0C6C, 0x0C6D, bytes(2)),
+}
+# Where each command has its bit in the answer to Read Local Supported Commands (Core
+# specification, volume 4, part E, 6.27): opcode: (octet, bit). The kernel sends many
+# commands only when their bit is set, so the bits are made from what is answered here.
+COMMAND_BITS = {
+    0x0401: (0, 0), 0x0402: (0, 1), 0x0405: (0, 4), 0x0406: (0, 5), 0x0408: (0, 7), 0x0419: (2, 3), 0x041A: (2, 4),
+    0x080E: (5, 3), 0x080F: (5, 4), 0x0C01: (5, 6), 0x0C03: (5, 7), 0x0C05: (6, 0), 0x0C0D: (6, 5), 0x0C12: (6, 7),
+    0x0C13: (7, 0), 0x0C14: (7, 1), 0x0C15: (7, 2), 0x0C16: (7, 3), 0x0C17: (7, 4), 0x0C18: (7, 5), 0x0C19: (7, 6),
+    0x0C1A: (7, 7), 0x0C1B: (8, 0), 0x0C1C: (8, 1), 0x0C1D: (8, 2), 0x0C1E: (8, 3), 0x0C1F: (8, 4), 0x0C20: (8, 5),
+    0x0C23: (9, 0), 0x0C24: (9, 1), 0x0C25: (9, 2), 0x0C26: (9, 3), 0x0C38: (11, 2), 0x0C39: (11, 3), 0x0C3A: (11, 4),
+    0x0C44: (12, 6), 0x0C45: (12, 7), 0x0C46: (13, 0), 0x0C47: (13, 1), 0x1001: (14, 3), 0x1003: (14, 5),
+    0x1004: (14, 6), 0x1005: (14, 7), 0x1009: (15, 1), 0x0C51: (17, 0), 0x0C52: (17, 1), 0x0C55: (17, 5),
+    0x0C56: (17, 6), 0x0C58: (18, 0), 0x0C59: (18, 1), 0x0C6C: (24, 5), 0x0C6D: (24, 6), 0x2001: (25, 0),
+    0x2002: (25, 1), 0x2003: (25, 2), 0x2005: (25, 4), 0x2006: (25, 5), 0x2007: (25, 6), 0x2008: (25, 7),
+    0x2009: (26, 0), 0x200A: (26, 1), 0x200B: (26, 2), 0x200C: (26, 3), 0x200D: (26, 4), 0x200E: (26, 5),
+    0x200F: (26, 6), 0x2010: (26, 7), 0x2011: (27, 0), 0x2012: (27, 1), 0x2018: (27, 7), 0x201C: (28, 3),
+}
+HANDLERS = {}
+
+
+def answers(opcode):
+    """Mark a method as the answer to an HCI command.
+
+    It gets the command's parameters and returns the return parameters of a Command
+    Complete, status first, or a number: the status of a Command Status, for a
+    command whose result comes later as an event of its own.
+    """
+    def note(handler):
+        HANDLERS[opcode] = handler
+        return handler
+    return note
+
+
+def setting(name, write):
+    if write:
+        def handler(self, params):
+            self.settings[name] = bytes(params)
+            return OK
+    else:
+        def handler(self, params):
+            return OK + self.settings[name]
+    return handler
+
+
+for _name, (_read, _write, _) in SETTINGS.items():
+    HANDLERS[_read], HANDLERS[_write] = setting(_name, False), setting(_name, True)
+
+
+class Controller:
+    def __init__(self):
+        self.fd = os.open(VHCI, os.O_RDWR)
+        # Asks for a BR/EDR and LE controller; the kernel answers with the same two
+        # bytes and the number of the hci device it made.
+        os.write(self.fd, b"\xff\x00")
+        self.index = struct.unpack("<H", os.read(self.fd, 64)[2:4])[0]
+        self.timers, self.count, self.noted, self.unknown = [], 0, None, set()
+        self.reset(b"")
+
+    @answers(0x0C03)
+    def reset(self, params):
+        self.timers.clear()
+        self.settings = {name: value for name, (_, _, value) in SETTINGS.items()}
+        # Each of these is None, or the token of what is going on: a timer set for
+        # something that has since ended finds another token and does nothing.
+        self.inquiry = self.le_scan = self.paging = self.le_connecting = None
+        self.naming = {}
+        self.scan_type = self.scan_policy = 0
+        self.advertising, self.adv_data, self.adv_rsp = False, b"", b""
+        self.accept = set()
+        return OK
+
+    def after(self, seconds, action):
+        self.count += 1
+        heapq.heappush(self.timers, (time.monotonic() + seconds, self.count, action))
+
+    def event(self, code, params):
+        os.write(self.fd, bytes((0x04, code, len(params))) + params)
+
+    def run(self):
+        self.note()
+        while True:
+            while self.timers and self.timers[0][0] <= time.monotonic():
+                heapq.heappop(self.timers)[2]()
+            wait = max(0.0, self.timers[0][0] - time.monotonic()) if self.timers else None
+            if not select.select([self.fd], [], [], wait)[0]:
+                continue
+            packet = os.read(self.fd, 4096)
+            # Commands only: with no connection there is no data to carry.
+            if len(packet) >= 4 and packet[0] == 0x01:
+                self.command(struct.unpack("<H", packet[1:3])[0], packet[4:])
+                self.note()
+
+    def command(self, opcode, params):
+        handler = HANDLERS.get(opcode)
+        if handler:
+            try:
+                answer = handler(self, params)
+            except (IndexError, struct.error):      # fewer parameters than the command has
+                answer = bytes((INVALID,))
+        else:
+            answer = UNKNOWN_COMMAND
+            if opcode not in self.unknown:
+                self.unknown.add(opcode)
+                print(f"no answer for HCI command 0x{opcode:04x}", flush=True)
+        # In both the 1 says the host may send its next command.
+        if isinstance(answer, int):
+            self.event(0x0F, struct.pack("<BBH", answer, 1, opcode))
+        else:
+            self.event(0x0E, struct.pack("<BH", 1, opcode) + answer)
+
+    def note(self):
+        """Keep the state file to what the radio is doing."""
+        name = "".join(c for c in local_name(self.adv_data) or local_name(self.adv_rsp) if c.isprintable())
+        text = "".join(line + "\n" for line in (
+            f"pid={os.getpid()}", f"hci=hci{self.index}", f"address={ADDRESS}",
+            "scan=" + " ".join(kind for kind, on in (("le", self.le_scan), ("bredr", self.inquiry)) if on),
+            "advertising=" + ("yes" if self.advertising else ""), "name=" + (name if self.advertising else ""),
+            *(f"device={kind} {device['address']} {device['name']}"
+              for kind, devices in (("le", LE_DEVICES), ("bredr", BREDR_DEVICES)) for device in devices)))
+        if text != self.noted:
+            with open(STATE + ".new", "w") as out:
+                out.write(text)
+            os.replace(STATE + ".new", STATE)
+            self.noted = text
+
+    def page_timeout(self):
+        """How long the host has a page go unanswered, in seconds; it is set in slots."""
+        return struct.unpack("<H", self.settings["page timeout"])[0] * 0.000625
+
+    # What the controller is.
+
+    @answers(0x1001)
+    def version(self, params):
+        # HCI and LMP version 8 is Bluetooth 4.2; maker 0xFFFF is the number for tests.
+        return struct.pack("<BBHBHH", 0, 8, 0, 8, 0xFFFF, 0)
+
+    @answers(0x1002)
+    def commands(self, params):
+        bits = bytearray(64)
+        for opcode in HANDLERS:
+            if opcode in COMMAND_BITS:
+                octet, bit = COMMAND_BITS[opcode]
+                bits[octet] |= 1 << bit
+        return OK + bits
+
+    @answers(0x1003)
+    def features(self, params):
+        return OK + FEATURES
+
+    @answers(0x1004)
+    def more_features(self, params):
+        # Page 1 is the host's own: simple pairing and LE as it has switched them on.
+        host = bytes((self.settings["simple pairing"][0] & 1 | (self.settings["le host"][0] & 1) << 1,)) + bytes(7)
+        return bytes((0, params[0], 1)) + (FEATURES, host, bytes(8))[min(params[0], 2)]
+
+    @answers(0x1005)
+    def buffers(self, params):
+        return struct.pack("<BHBHH", 0, 1021, 60, 4, 4)
+
+    @answers(0x1009)
+    def address(self, params):
+        return OK + bdaddr(ADDRESS)
+
+    @answers(0x0C38)
+    def access_codes(self, params):
+        return OK + b"\x02"         # general and limited
+
+    @answers(0x2002)
+    def le_buffers(self, params):
+        return struct.pack("<BHB", 0, 27, 8)
+
+    @answers(0x2003)
+    def le_features(self, params):
+        return OK + LE_FEATURES
+
+    @answers(0x2007)
+    def le_power(self, params):
+        return OK + b"\x00"
+
+    @answers(0x200F)
+    def le_accept_size(self, params):
+        return OK + b"\x08"
+
+    @answers(0x2018)
+    def le_random(self, params):
+        return OK + os.urandom(8)
+
+    @answers(0x201C)
+    def le_states(self, params):
+        return OK + LE_STATES
+
+    # Taken and not acted on: every event is sent whatever the masks say, the kernel
+    # drops what it did not ask for; and there are no link keys to keep.
+
+    @answers(0x0C01)
+    @answers(0x0C05)
+    @answers(0x2001)
+    @answers(0x2005)
+    @answers(0x2006)
+    def accepted(self, params):
+        return OK
+
+    @answers(0x0C0D)
+    def stored_keys(self, params):
+        return struct.pack("<BHH", 0, 0, 0)
+
+    @answers(0x0C12)
+    def delete_keys(self, params):
+        return struct.pack("<BH", 0, 0)
+
+    # Looking for BR/EDR devices.
+
+    @answers(0x0401)
+    def inquire(self, params):
+        if self.inquiry:
+            return DISALLOWED
+        token = self.inquiry = object()
+        # The devices are discoverable to everyone, not in the limited way.
+        for n, device in enumerate(BREDR_DEVICES if params[:3] == GIAC else ()):
+            self.after(0.5 + 0.3 * n, lambda device=device: self.found(token, device))
+        self.after(params[3] * 1.28, lambda: self.inquired(token))
+        return 0
+
+    def found(self, token, device):
+        if self.inquiry is not token:
+            return
+        # Address, page scan repetition mode R1, reserved, class, clock offset.
+        who = bdaddr(device["address"]) + b"\x01\x00"
+        rest = device["class"].to_bytes(3, "little") + bytes(2)
+        rssi = struct.pack("b", device["rssi"] + random.randint(-3, 3))
+        mode = self.settings["inquiry mode"][0]
+        if mode == 2:
+            self.event(0x2F, b"\x01" + who + rest + rssi + device["eir"].ljust(240, b"\0"))
+        elif mode == 1:
+            self.event(0x22, b"\x01" + who + rest + rssi)
+        else:
+            self.event(0x02, b"\x01" + who + b"\x00" + rest)
+
+    def inquired(self, token):
+        if self.inquiry is token:
+            self.inquiry = None
+            self.event(0x01, OK)
+            self.note()
+
+    @answers(0x0402)
+    def inquiry_cancel(self, params):
+        if not self.inquiry:
+            return bytes((DISALLOWED,))
+        self.inquiry = None
+        return OK
+
+    @answers(0x0419)
+    def name_request(self, params):
+        peer = params[:6]
+        token = self.naming[peer] = object()
+        device = next((d for d in BREDR_DEVICES if bdaddr(d["address"]) == peer), None)
+        if device:
+            self.after(0.4, lambda: self.named(peer, token, 0, device["name"].encode()))
+        else:
+            self.after(self.page_timeout(), lambda: self.named(peer, token, PAGE_TIMEOUT, b""))
+        return 0
+
+    @answers(0x041A)
+    def name_cancel(self, params):
+        peer = params[:6]
+        if peer not in self.naming:
+            return bytes((INVALID,)) + peer
+        token = self.naming[peer]
+        self.after(0, lambda: self.named(peer, token, NO_CONNECTION, b""))
+        return OK + peer
+
+    def named(self, peer, token, status, name):
+        if self.naming.get(peer) is token:
+            del self.naming[peer]
+            self.event(0x07, bytes((status,)) + peer + name.ljust(248, b"\0"))
+
+    # Connecting: nobody answers.
+
+    @answers(0x0405)
+    def connect(self, params):
+        if self.paging:
+            return DISALLOWED
+        token = self.paging = [params[:6]]
+        self.after(self.page_timeout(), lambda: self.paged(token, PAGE_TIMEOUT))
+        return 0
+
+    @answers(0x0408)
+    def connect_cancel(self, params):
+        token = self.paging
+        if not token or token[0] != params[:6]:
+            return bytes((NO_CONNECTION,)) + params[:6]
+        self.after(0, lambda: self.paged(token, NO_CONNECTION))
+        return OK + params[:6]
+
+    def paged(self, token, status):
+        if self.paging is token:
+            self.paging = None
+            # Status, no handle, the address, an ACL link, not encrypted.
+            self.event(0x03, struct.pack("<BH", status, 0) + token[0] + b"\x01\x00")
+
+    @answers(0x0406)
+    def disconnect(self, params):
+        return NO_CONNECTION
+
+    @answers(0x200D)
+    def le_connect(self, params):
+        if self.le_connecting:
+            return DISALLOWED
+        token = self.le_connecting = [params[5:12]]
+        around = {b"\x01" + bdaddr(device["address"]) for device in LE_DEVICES}
+        # To one device, or with the filter policy set to the first heard of the accept
+        # list. One of the devices here is heard and then does not answer; for any
+        # other the radio keeps listening until the host gives up and cancels.
+        wanted = sorted(self.accept & around)[:1] if params[4] else [peer for peer in token if peer in around]
+        if wanted:
+            token[0] = wanted[0]
+            self.after(1.0, lambda: self.le_connected(token, NOT_ESTABLISHED))
+        return 0
+
+    @answers(0x200E)
+    def le_connect_cancel(self, params):
+        token = self.le_connecting
+        if not token:
+            return bytes((DISALLOWED,))
+        self.after(0, lambda: self.le_connected(token, NO_CONNECTION))
+        return OK
+
+    def le_connected(self, token, status):
+        if self.le_connecting is token:
+            self.le_connecting = None
+            # LE Connection Complete: status, no handle, as central, the peer; no parameters.
+            self.event(0x3E, b"\x01" + struct.pack("<BHB", status, 0, 0) + token[0] + bytes(7))
+
+    @answers(0x2010)
+    def le_accept_clear(self, params):
+        self.accept.clear()
+        return OK
+
+    @answers(0x2011)
+    def le_accept_add(self, params):
+        self.accept.add(bytes(params[:7]))
+        return OK
+
+    @answers(0x2012)
+    def le_accept_remove(self, params):
+        self.accept.discard(bytes(params[:7]))
+        return OK
+
+    # Looking for Low Energy devices.
+
+    @answers(0x200B)
+    def le_scan_set(self, params):
+        self.scan_type, self.scan_policy = params[0], params[5]
+        return OK
+
+    @answers(0x200C)
+    def le_scan_enable(self, params):
+        self.le_scan = None
+        if params[0]:
+            token = self.le_scan = object()
+            for n, device in enumerate(LE_DEVICES):
+                self.after(0.2 + 0.25 * n, lambda device=device: self.heard(token, device, params[1]))
+        return OK
+
+    def heard(self, token, device, once):
+        """One advertisement of a device, and the next one in a second unless the host wants each device once."""
+        if self.le_scan is not token:
+            return
+        who = b"\x01" + bdaddr(device["address"])
+        if not self.scan_policy & 1 or who in self.accept:
+            # LE Advertising Report, one device in each: connectable advertising, and the
+            # scan response an active scan gets for asking.
+            for kind, data in ((0x00, device["adv"]), (0x04, device["rsp"]))[:1 + (self.scan_type & 1)]:
+                rssi = struct.pack("b", device["rssi"] + random.randint(-3, 3))
+                self.event(0x3E, bytes((0x02, 1, kind)) + who + bytes((len(data),)) + data + rssi)
+        if not once:
+            self.after(1.0, lambda: self.heard(token, device, once))
+
+    # Being found: what the Flipper advertises is kept, for the state file; nobody hears it.
+
+    @answers(0x2008)
+    def le_adv_data(self, params):
+        self.adv_data = bytes(params[1:1 + params[0]])
+        return OK
+
+    @answers(0x2009)
+    def le_adv_response(self, params):
+        self.adv_rsp = bytes(params[1:1 + params[0]])
+        return OK
+
+    @answers(0x200A)
+    def le_adv_enable(self, params):
+        self.advertising = bool(params[0])
+        return OK
+
+
+if __name__ == "__main__":
+    Controller().run()

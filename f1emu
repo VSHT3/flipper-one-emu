@@ -1679,8 +1679,10 @@ def cmd_purge(a):
 
 
 SIM_DIR = Path(__file__).resolve().parent / "sim"
-# What each simulator is made of: the kernel module that provides it.
-SIM_MODULES = {"wifi": "mac80211_hwsim", "battery": "test_power", "modem": "wwan_hwsim", "laptop": "veth"}
+# What each simulator is made of: the kernel module that provides it. Bluetooth's is the
+# kernel's end of a controller that sim/btcontroller plays.
+SIM_MODULES = {"wifi": "mac80211_hwsim", "battery": "test_power", "modem": "wwan_hwsim", "laptop": "veth",
+               "bluetooth": "hci_vhci"}
 VIDEO_MODULES = ("virtio_dma_buf", "virtio-gpu", "virtio_input")
 # Not tied to one simulator's switch: this project's own module (sim/f1emu_sim.c, the
 # board's LED controller, GPIO port, M.2 radio switch and SIM selector), and the kernel's
@@ -1743,6 +1745,10 @@ echo mcu=$(cat /sys/module/f1emu_sim/parameters/led_state 2>/dev/null)
 for l in eth0 eth1 wifi link; do d=/sys/class/leds/flipper-one:rgb:$l; echo led_$l=$(cat $d/brightness $d/multi_intensity 2>/dev/null); done
 echo bank=$(cd /sys/module/f1emu_sim/parameters 2>/dev/null && cat ext_dir ext_out ext_in 2>/dev/null)
 echo lines=$(cd /sys/kernel/config/gpio-aggregator/ext_gpio 2>/dev/null && for l in line*; do echo ${l#line}:$(cat $l/name):$(cat $l/offset); done)
+b=/run/f1emu/bluetooth
+kill -0 "$(sed -n 's/^pid=//p' $b 2>/dev/null)" 2>/dev/null && { sed 's/^/bt_/' $b
+  h=$(sed -n 's/^hci=//p' $b); echo bt_up=$(hciconfig $h 2>/dev/null | grep -c 'UP RUNNING')
+  echo bt_blocked=$(cat /sys/class/bluetooth/$h/rfkill*/soft 2>/dev/null); }
 sed -n 's/^ ssid="\(.*\)"$/net=\1/p; s/^ psk="\(.*\)"$/psk=\1/p' /run/f1emu/ap?.conf 2>/dev/null
 /usr/bin/nmcli -t -f SSID,SIGNAL,SECURITY,FREQ device wifi list --rescan no 2>/dev/null | sed 's/^/scan=/'
 true
@@ -1874,10 +1880,11 @@ def sim_on(inst, kinds):
                *(SIM_DIR / f"{name}.sh" for name in ("wifi", "laptop", "usbpc", "usba", "battery", "cell")),
                f"{target}:/run/f1emu/"])
     run(scp + [*(SIM_DIR / name for name in ("mmcli", "qmicli", "nmcli")), f"{target}:/run/f1emu/shims/"])
-    run(scp + [SIM_DIR / "modemmanager", SIM_DIR / "input", f"{target}:/run/f1emu/"])
+    run(scp + [SIM_DIR / "modemmanager", SIM_DIR / "input", SIM_DIR / "btcontroller", f"{target}:/run/f1emu/"])
     steps, restart = [], False
-    loaded = inst.ssh("lsmod; [ -e /dev/uinput ] && ! /run/f1emu/input status >/dev/null 2>&1 && echo input-wanted; true",
-                      root=True).stdout
+    loaded = inst.ssh("lsmod; [ -e /dev/uinput ] && ! /run/f1emu/input status >/dev/null 2>&1 && echo input-wanted; "
+                      "kill -0 \"$(sed -n 's/^pid=//p' /run/f1emu/bluetooth 2>/dev/null)\" 2>/dev/null && echo btcontroller-runs; "
+                      "true", root=True).stdout
     if "input-wanted" in loaded:
         # The buttons and the touchpad, made with uinput under the names the MCU's driver
         # gives them (sim/input). Like the LEDs they are the board's, whichever simulators are
@@ -1939,6 +1946,17 @@ def sim_on(inst, kinds):
         # in the order of the list, so it is put at its head.
         steps.insert(0, "{ ! systemctl -q is-active router-lan-bridge 2>/dev/null || "
                         "nft list table ip nm-shared-br-lan >/dev/null 2>&1 || systemctl restart router-lan-bridge; }")
+    if "bluetooth" in kinds and "btcontroller-runs" not in loaded:
+        # The adapter is there for as long as a program holds /dev/vhci and answers as
+        # its radio (sim/btcontroller). udev starts bluetoothd for a first adapter, and
+        # bluetoothd switches it on; that is waited for, so that the next command finds
+        # it on, but an adapter the OS keeps off is not an error. flipctl reads
+        # Bluetooth when asked, so it is not started again.
+        steps.append("{ modprobe bluetooth && { lsmod | grep -q '^hci_vhci' || insmod /run/f1emu/hci_vhci.ko; } && "
+                     "rm -f /run/f1emu/bluetooth && (setsid /run/f1emu/btcontroller >/run/f1emu/btcontroller.log 2>&1 &) && "
+                     "for i in $(seq 40); do hciconfig 2>/dev/null | grep -q 'UP RUNNING' && break; sleep 0.25; done; "
+                     "[ -e /run/f1emu/bluetooth ] || { echo 'the Bluetooth controller did not start:'; "
+                     "cat /run/f1emu/btcontroller.log; false; }; }")
     if "laptop" in kinds:
         steps.append("{ ip netns list | grep -q '^laptop' || sh /run/f1emu/laptop.sh up; }")
     if restart:
@@ -1963,13 +1981,16 @@ def sim_on(inst, kinds):
 
 def sim_state(inst):
     """What the pretend hardware is doing right now, read from the guest itself."""
-    raw, networks, scanned = {}, [], []
+    raw, networks, scanned, around = {}, [], [], []
     for line in inst.ssh(SIM_STATE, root=True, timeout=15).stdout.splitlines():
         key, found, value = line.partition("=")
         if key == "net":
             networks.append({"ssid": value, "password": None})
         elif key == "scan":
             scanned.append(value)
+        elif key == "bt_device":
+            kind, address, name = value.split(" ", 2)
+            around.append({"name": name, "address": address, "kind": kind})
         elif key == "psk" and networks:
             networks[-1]["password"] = value
         elif found:
@@ -1980,9 +2001,12 @@ def sim_state(inst):
     for network in networks:
         network["signal"], network["security"], network["freq"] = scan.get(network["ssid"], (None, None, None))
     watts = int(raw["current"] or 0) * int(raw["voltage"] or 0) / 1e12
+    # Bluetooth is not in `mods`: its module alone is no adapter, the controller behind it is.
     sim = [kind for kind, module in SIM_MODULES.items() if module in raw["mods"]]
     if raw["eth1"]:
         sim.append("laptop")
+    if raw.get("bt_hci"):
+        sim.append("bluetooth")
     return {
         "sim": sim,
         "eth0": raw["eth0"] == "1",
@@ -2015,6 +2039,14 @@ def sim_state(inst):
         # What is in USB-A (a key of USBA; None is nothing) and the file in /dev the Flipper has it as.
         "usba": (raw["usba"].split() or [None])[0],
         "usba_node": (raw["usba"].split() or [None])[-1],
+        # The Bluetooth adapter, or None: whether the OS has it switched on and whether its
+        # rfkill switch is off; what it is looking for ("le", "bredr"); the name it
+        # advertises itself under ("" for none), None while it does not advertise; and the
+        # pretend devices in range, "le" ones advertising, "bredr" ones answering an inquiry.
+        "bluetooth": {"adapter": raw["bt_hci"], "address": raw["bt_address"], "powered": raw["bt_up"] == "1",
+                      "blocked": raw["bt_blocked"] == "1", "scanning": raw["bt_scan"].split(),
+                      "advertising": raw["bt_name"] if raw["bt_advertising"] else None,
+                      "devices": around} if raw.get("bt_hci") else None,
         # Watts out of the battery, and watts coming in through USB-C1: what goes
         # into the battery plus the same idle draw the device needs for itself.
         "charging": watts > 0,
@@ -2482,6 +2514,12 @@ def cmd_sim(a):
         print(f"modem    {'on, %s, %s, signal %d%%, %s SIM, radio %s, data %s' % (state['operator'], state['tech'], state['signal'], state['card'], 'on' if state['radio'] else 'off', 'up' if state['data'] else 'down') if 'modem' in on else 'off'}")
         print(f"laptop   {'plugged into ETH1, ' + (state['laptops']['eth1'] or 'no address yet') if 'laptop' in on else 'off'}")
         print(f"usb-a    {state['usba'] + ', ' + state['usba_node'] if state['usba'] else 'empty'}")
+        bt = state["bluetooth"]
+        print("bluetooth " + ("off" if not bt else ", ".join(filter(None, (
+            f"on, {bt['adapter']} {bt['address']}",
+            "radio switched off (rfkill)" if bt["blocked"] else "powered" if bt["powered"] else "not powered",
+            bt["scanning"] and "scanning", bt["advertising"] is not None and f"advertising as \"{bt['advertising']}\"",
+            "in range: " + "; ".join(device["name"] for device in bt["devices"]))))))
         if state["leds"]:
             print("leds     " + ", ".join(f"{name} {'off' if not any(led['rgb']) else 'breathing' if led['moving'] else 'on'}"
                                           for name, led in state["leds"].items())
@@ -3099,7 +3137,7 @@ def mcp_tools():
     return {
         "status": ("List the emulator's instances and whether they run.", {}, [], lambda p: ["status"]),
         "start": ("Boot Flipper OS in an instance. Takes about 20 seconds.",
-                  name | {"sim": text("pretend hardware to load: all, or a comma list of wifi,battery,modem,laptop,video"),
+                  name | {"sim": text("pretend hardware to load: all, or a comma list of wifi,battery,modem,laptop,bluetooth,video"),
                           "ephemeral": {"type": "boolean", "description": "throw away all changes when it stops"}}, [],
                   lambda p: ["start", *n(p), "--open", "none", *(["--sim", p["sim"]] if p.get("sim") else []),
                              *(["--ephemeral"] if p.get("ephemeral") else [])]),
@@ -3306,9 +3344,9 @@ def main():
     add("umount", cmd_umount, "release the shared folders of an instance")
 
     s = add("sim", cmd_sim, "pretend hardware: Wi-Fi networks, battery, USB-C cable, a device in USB-A, 5G modem, "
-            "a laptop on ETH1, the GPIO port, captures")
+            "a laptop on ETH1, Bluetooth, the GPIO port, captures")
     s.add_argument("action", choices=("on", "battery", "usb", "usba", "modem", "laptop", "wifi", "gpio", "pcap", "status"))
-    s.add_argument("values", nargs="*", help="on: wifi battery modem laptop video (default: the first three); "
+    s.add_argument("values", nargs="*", help="on: wifi battery modem laptop bluetooth video (default: the first three); "
                    "battery: level 0-100; usb: none, charger, device or laptop; "
                    "usba: none, stick, serial or keyboard [TEXT to type]; laptop: on, off or run COMMAND; "
                    "wifi: nothing (the networks in range), join NAME [PASSWORD] or leave; "
