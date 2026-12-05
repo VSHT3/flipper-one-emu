@@ -466,10 +466,12 @@ class Instance:
         # One connection per user stays open and the commands share it. Each new
         # connection costs the emulated guest a key exchange: half a second on a
         # fast PC, several on a slow one, and the page asks for the state every
-        # second or two. The path of a socket has a short limit.
+        # second or two. The path of a socket has a short limit (107 bytes), and
+        # ssh first makes the socket under a name 17 characters longer; an
+        # instance kept somewhere deeper than that goes without sharing.
         shared = self.ssh_shared(root)
         share = ["-o", "ControlMaster=auto", "-o", f"ControlPath={shared}", "-o", "ControlPersist=120",
-                 "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"] if len(str(shared)) < 100 else []
+                 "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"] if len(str(shared)) <= 90 else []
         return [tool, "-i", str(SSH_KEY), port_flag, str(self.state["ssh_port"]),
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "LogLevel=ERROR", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10", *share], \

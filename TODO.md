@@ -156,9 +156,9 @@ the order it would be noticed. The ideas are untried unless they say so.
   ATT and SMP in `sim/btcontroller`); a pretend host that pairs with the
   keyboard app; the adapter on the page; a `sim bluetooth` command to add
   or remove devices. System Info shows `-` for the adapter's maker.
-- An instance whose directory path is long (over about 85 characters)
-  cannot have the shared SSH connection: the socket's path passes the
-  107 bytes a Unix socket may have. Put the sockets somewhere short.
+- An instance whose directory path is long (over about 80 characters) goes
+  without the shared SSH connection, since a socket's path may have 107
+  bytes; its commands are slower. The sockets could live somewhere short.
 - Wi-Fi as on the device: monitor mode on the simulated card did not
   capture 2.4 and 5 GHz frames when tried (6 GHz did); unfinished. The 5
   and 6 GHz networks were joined from the command line only. The apps that
