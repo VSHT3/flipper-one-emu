@@ -621,6 +621,7 @@ def forget_suspend(inst):
 
 
 def qemu_command(inst, meta, entry, boot, opts):
+    quirks = ""
     kvm = platform.machine() == "aarch64" and os.access("/dev/kvm", os.R_OK | os.W_OK)
     if kvm:
         machine = ["-M", "virt,acpi=off,gic-version=host", "-accel", "kvm", "-cpu", "host"]
@@ -628,19 +629,27 @@ def qemu_command(inst, meta, entry, boot, opts):
         # Emulating pointer authentication is the single most expensive CPU feature
         # under TCG: with it off, boot went from 21 s to 17 s and a Python loop in
         # the guest from 7.7 s to 3.1 s on the machine this was measured on.
-        # QEMU 8.2 cannot be given `max`: about half its boots of this kernel stop
-        # dead before the first console line, both CPUs spinning in the kernel
-        # (measured on Ubuntu 24.04's 8.2.2: 20 of 36 boots hung with `max`, none
-        # of 24 with a named model). QEMU 11 boots `max` every time and ten
-        # seconds sooner than a named model. Untested in between, so only 11 and
-        # later get `max`.
-        version = re.search(r"version (\d+)", qemu_version())
-        cpu = "max,pauth=off" if version and int(version.group(1)) >= 11 else "cortex-a72"
+        # Older QEMUs cannot be given plain `max`: on 8.2 about half the boots of
+        # this kernel stop dead before the first console line, both CPUs spinning.
+        # The `cpu` workflow counted it (.github/workflows/cpu.yml, December 2026):
+        # the kernel's use of the memory-copy instructions (FEAT_MOPS) is what
+        # hangs, and `arm64.nomops` cured it, 0 hangs in 42 boots on 8.2.2 and in
+        # 30 each on 9.2.1, 10.0 and 10.1, booting 10 to 30 s sooner than a named
+        # model. 10.2.1 hung every boot with `max` even so, and 9.0 failed
+        # otherwise, so anything not counted gets the named model, which never
+        # hung anywhere. QEMU 11 boots `max` as it is.
+        version = re.search(r"version (\d+)\.(\d+)", qemu_version())
+        version = (int(version.group(1)), int(version.group(2))) if version else (0, 0)
+        cpu = "cortex-a72"
+        if version >= (11, 0):
+            cpu = "max,pauth=off"
+        elif version in ((8, 2), (9, 2), (10, 0), (10, 1)):
+            cpu, quirks = "max,pauth=off", "arm64.nomops "
         machine = ["-M", "virt,acpi=off", "-accel", "tcg,thread=multi", "-cpu", cpu]
     # The Flipper kernel is device-tree only: with ACPI tables present it finds no
     # timer and panics, hence acpi=off. hvc0 is listed last so systemd logs there.
     append = (f"root=UUID={meta['fsid']} rootflags=subvol=@{entry['profile']} rw rootwait "
-              f"console=tty0 console=hvc0 {credentials(ssh_public_key())} {opts['append']}").strip()
+              f"console=tty0 console=hvc0 {quirks}{credentials(ssh_public_key())} {opts['append']}").strip()
     forwards = [f"hostfwd=tcp:127.0.0.1:{opts['guest_port']}-:8899", f"hostfwd=tcp:127.0.0.1:{opts['ssh_port']}-:22"]
     for spec in opts["forward"]:
         m = re.fullmatch(r"(\d+):(\d+)(/udp)?", spec)

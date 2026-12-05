@@ -35,10 +35,13 @@ What is left, most useful first within each section.
 
 ## Reliability
 
-- The CI hang is worked around, not understood: QEMU 8.2 gets the CPU model
-  `cortex-a72` instead of `max`. Which feature of `max` stops this kernel was
-  not isolated, and QEMU 9 and 10 were never tried; they get `cortex-a72`
-  too, which boots about ten seconds slower than `max` does on QEMU 11.
+- The boot hang of `-cpu max` on older QEMUs is narrowed down, not
+  understood: with `arm64.nomops` it is gone on 8.2, 9.2, 10.0 and 10.1
+  (the `cpu` workflow, 30 to 42 boots each), so it is the kernel's use of
+  FEAT_MOPS under those QEMUs. QEMU 10.2.1 (Ubuntu 26.04's, in a container)
+  hung all 30 boots with `max` even so, and 9.0.2 failed with `max` in
+  another way that was not read; both get `cortex-a72`. Whether it is
+  QEMU's emulation or the kernel that is wrong was not found out.
 - Speed. Measured on the development PC, build 2511: boot 18 s (16 s of it
   inside the guest, of which `ldconfig`, `sshd-keygen` and `smbd` are about
   2 s each and run on every boot of an `--ephemeral` instance, each being a
