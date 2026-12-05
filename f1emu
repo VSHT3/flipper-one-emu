@@ -1557,10 +1557,14 @@ def sim_on(inst, kinds):
         # before it watched for wwan0 still finds it. The OS gathers the port's pins into
         # ext_gpio with a script of its own, which its service runs only on the real board;
         # without the port the rest still works. udev hands flipctl the LEDs' files, and has
-        # to be done before flipctl starts and opens them.
+        # to be done before flipctl starts and opens them. Builds up to 2495 light the LEDs
+        # from a udev rule that runs when a port appears, which was before there were LEDs:
+        # the ports are announced again.
         steps.append("modprobe rfkill && insmod /run/f1emu/f1emu_sim.ko mcu=1 && "
                      "{ if [ -e /sys/module/f1emu_sim/parameters/ext_in ] && [ -x /usr/local/bin/ext-gpio.sh ]; "
-                     "then /usr/local/bin/ext-gpio.sh || true; fi; } && udevadm settle")
+                     "then /usr/local/bin/ext-gpio.sh || true; fi; } && udevadm settle && "
+                     "{ [ ! -e /etc/udev/rules.d/99-network-leds.rules ] || [ ! -e /sys/class/leds/flipper-one:rgb:eth0 ] || "
+                     "{ udevadm trigger --action=add --subsystem-match=net && udevadm settle; }; }")
         restart = True
     if "laptop" in kinds:
         steps.append("{ ip netns list | grep -q '^laptop' || sh /run/f1emu/laptop.sh up; }")
