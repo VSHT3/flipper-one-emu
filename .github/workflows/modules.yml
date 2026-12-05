@@ -1,0 +1,54 @@
+name: modules
+
+# Builds the simulator kernel modules for the newest official build's kernel
+# and publishes them in the release `sim-modules`, where `f1emu sim on` looks
+# before it compiles anything itself. Compiling inside the emulated guest
+# takes the runner about a quarter of an hour; when the set for this kernel
+# and these sources is already published, `sim on` downloads it and nothing
+# is uploaded.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 3 * * *"
+  push:
+    branches: [main]
+    paths:
+      - sim/build.sh
+      - sim/f1emu_sim.c
+      - .github/workflows/modules.yml
+
+permissions:
+  contents: write
+
+jobs:
+  simulators:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install requirements
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 qemu-utils zstd btrfs-progs openssh-client
+      - name: Boot, and download or build the simulators
+        run: |
+          ./f1emu start --open none --no-audio --timeout 900
+          ./f1emu sim on
+          ./f1emu sim status --json
+      - name: Publish the modules if they are new
+        run: |
+          mkdir out
+          file=$(./f1emu _sim-pack out)
+          gh release view sim-modules >/dev/null 2>&1 || gh release create sim-modules --latest=false \
+            --title "Simulator kernel modules" \
+            --notes "Kernel modules for \`f1emu sim\`, built by the modules workflow from Flipper's kernel source and sim/ of this repository, one file per kernel and source revision. \`f1emu\` downloads the one it needs."
+          if gh release view sim-modules --json assets -q '.assets[].name' | grep -qx "$(basename "$file")"; then
+            echo "already published: $(basename "$file")"
+          else
+            gh release upload sim-modules "$file"
+          fi
+      - run: ./f1emu stop
+        if: always()

@@ -49,22 +49,3 @@ jobs:
             panel.png
             boot-screen.png
           if-no-files-found: ignore
-
-  # Compiling the simulators inside an emulated guest takes the runner a long
-  # time, so not on every push.
-  simulators:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install requirements
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 qemu-utils zstd btrfs-progs openssh-client
-      - name: Boot and build the simulators from nothing
-        run: |
-          ./f1emu start --open none --no-audio --timeout 900
-          ./f1emu sim on
-          ./f1emu sim status --json
-          ./f1emu stop
