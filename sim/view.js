@@ -221,6 +221,16 @@
   const GREEN = '#58e06f', YELLOW = '#ffe14f', ORANGE = '#ff9a3c', RED = '#ff5a52';
   // What Flipper OS sets its network lights to: 120 255 0 and 0 255 255.
   const LIME = '#8cf53c', CYAN = '#3deaea';
+  // An RGB LED as a lamp on the photo. `rgb` is each channel's share of the
+  // brightest one, `duty` how hard that one is driven, both 0 to 1. A channel
+  // lands where LIME and CYAN put theirs, and the lamp stands between dark and
+  // that colour by the lightness the eye makes of the duty (CIE 1931, which
+  // flipctl draws its fades in too).
+  const shade = (rgb, duty) => {
+    const seen = duty > 0.008856 ? 1.16 * Math.cbrt(duty) - 0.16 : 9.033 * duty;
+    const dark = OFF.match(/\w\w/g).map(h => parseInt(h, 16));
+    return 'rgb(' + rgb.map((c, i) => Math.round(dark[i] + (60 + 186 * c - dark[i]) * seen)).join(',') + ')';
+  };
 
   // ---------- controls: a column on the right ----------
   const el = (tag, props, ...kids) => {
@@ -572,20 +582,41 @@
                                      laptop: 'USB-C1 · laptop' }[cableIn] : '';
     labels.hdmi.textContent = state.video ? 'HDMI · screen' : '';
 
-    // flipctl lights each network lamp while its port has a link, in these
-    // colours, and breathes it until the port has an address (net_leds.rs in
-    // flipctl-slint; builds up to 2495 had the OS light them steadily with
-    // 99-network-leds.rules). LINK is held dark, so here it stays dark.
-    const net = (name, lit, color) => {
+    const net = (name, color, breathe) => {
       lamp[name].classList.add('net');
-      lamp[name].classList.toggle('lit', Boolean(lit));
-      lamp[name].classList.toggle('breathe', Boolean(lit && !state.addressed[name]));
-      light(lamp[name], lit ? color : null);
+      lamp[name].classList.toggle('lit', Boolean(color));
+      lamp[name].classList.toggle('breathe', Boolean(color && breathe));
+      light(lamp[name], color || null);
     };
-    net('eth0', state.eth0, LIME);
-    net('eth1', state.eth1, LIME);
-    net('wifi', state.wifi === 'up', CYAN);
-    light(lamp.link, null);
+    if (state.leds) {
+      // The guest has the LEDs (f1emu_sim's LED controller, which flipctl's
+      // net_leds.rs drives, or anything else that writes /sys/class/leds):
+      // a lamp shows what the MCU was sent. Dark or lit and the colour are
+      // taken as they are, dimmed by the Link brightness of flipctl's LED
+      // Brightness screen. flipctl redraws a breathing lamp every 20 ms and
+      // this page asks every few seconds, so the level it happens to catch
+      // says nothing: a lamp whose colour keeps changing is drawn at full and
+      // given the page's own breath (flipctl's default one: 2.5 s, down to
+      // half), and going on and off keep the page's fades. A lamp that stands
+      // still is as bright as its LED.
+      const group = state.led_brightness.link / 255;
+      for (const name of ['eth0', 'eth1', 'wifi', 'link']) {
+        const led = state.leds[name], top = Math.max(...led.rgb) / 255;
+        net(name, top * group > 0 && shade(led.rgb.map(c => c / 255 / top), (led.moving ? 1 : top) * group), led.moving);
+      }
+    } else {
+      // No LEDs in the guest (a kernel without the LED driver, or simulators
+      // built by an older f1emu): the lamps follow the ports as flipctl drives
+      // them. Each is lit while its port has a link, in these colours, and
+      // breathes until the port has an address (net_leds.rs in flipctl-slint;
+      // builds up to 2495 had the OS light them steadily with
+      // 99-network-leds.rules). LINK is held dark.
+      const port = (name, lit, color) => net(name, lit && color, lit && !state.addressed[name]);
+      port('eth0', state.eth0, LIME);
+      port('eth1', state.eth1, LIME);
+      port('wifi', state.wifi === 'up', CYAN);
+      light(lamp.link, null);
+    }
 
     // The power meter follows Flipper's own emulator of it, the reference for
     // the firmware (flipperone-mcu-firmware issue 254). Neither is final.
