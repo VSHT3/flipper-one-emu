@@ -63,12 +63,16 @@ def local_name(data):
 
 # The Low Energy devices: static random addresses (the first two bits set), what each
 # advertises and what it adds when an active scan asks. Flags 0x06 is discoverable, Low
-# Energy only; 0x03 lists services (HID and battery; heart rate), 0x19 is the appearance
-# (keyboard; heart rate belt), 0x09 the name, 0x0A the transmit power.
+# Energy only; 0x03 lists services (HID; heart rate; battery), 0x19 is the appearance
+# (keyboard; heart rate belt), 0x09 the name, 0x0A the transmit power. The name is in
+# the advertisement, which it fills to its 31 bytes, and not in the answer to a scan: the
+# OS runs bluetooth-meshd, for which the kernel hands every report up by itself instead
+# of joining the two, and bluetoothd drops one that has no flags. A device that names
+# itself only when asked stays nameless there.
 LE_DEVICES = (
     {"address": "F1:E0:00:00:00:01", "name": "Simulated Keyboard", "rssi": -48,
-     "adv": ad(0x01, b"\x06") + ad(0x19, b"\xc1\x03") + ad(0x03, b"\x12\x18\x0f\x18"),
-     "rsp": ad(0x09, b"Simulated Keyboard")},
+     "adv": ad(0x01, b"\x06") + ad(0x19, b"\xc1\x03") + ad(0x03, b"\x12\x18") + ad(0x09, b"Simulated Keyboard"),
+     "rsp": ad(0x03, b"\x0f\x18") + ad(0x0A, b"\x00")},
     {"address": "F1:E0:00:00:00:02", "name": "Simulated Heart Rate", "rssi": -67,
      "adv": ad(0x01, b"\x06") + ad(0x03, b"\x0d\x18") + ad(0x09, b"Simulated Heart Rate"),
      "rsp": ad(0x19, b"\x41\x03") + ad(0x0A, b"\x00")},
@@ -216,7 +220,9 @@ class Controller:
         name = "".join(c for c in local_name(self.adv_data) or local_name(self.adv_rsp) if c.isprintable())
         text = "".join(line + "\n" for line in (
             f"pid={os.getpid()}", f"hci=hci{self.index}", f"address={ADDRESS}",
-            "scan=" + " ".join(kind for kind, on in (("le", self.le_scan), ("bredr", self.inquiry)) if on),
+            # Looking for devices: an active scan, an inquiry. Not the passive scan, in
+            # which the kernel listens all the time for the mesh daemon.
+            "scan=" + " ".join(kind for kind, on in (("le", self.le_scan and self.scan_type & 1), ("bredr", self.inquiry)) if on),
             "advertising=" + ("yes" if self.advertising else ""), "name=" + (name if self.advertising else ""),
             *(f"device={kind} {device['address']} {device['name']}"
               for kind, devices in (("le", LE_DEVICES), ("bredr", BREDR_DEVICES)) for device in devices)))
@@ -453,7 +459,7 @@ class Controller:
 
     @answers(0x200B)
     def le_scan_set(self, params):
-        self.scan_type, self.scan_policy = params[0], params[5]
+        self.scan_type, self.scan_policy = params[0], params[6]
         return OK
 
     @answers(0x200C)
