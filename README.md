@@ -85,7 +85,8 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 | `sim gpio [LINE 0\|1]` | List the GPIO port's lines, or put a level on one from outside |
 | `sim laptop on\|off\|run CMD` | A pretend laptop on ETH1 that gets its internet from the Flipper |
 | `sim pcap FILE [--seconds N]` | Capture the simulated Wi-Fi air, WPA2 handshakes included |
-| `press KEY...` | Press device buttons |
+| `press KEY...` | Press device buttons; `--hold SECONDS` for a long press, `--down` / `--up` to keep a key held |
+| `touch swipe\|tap\|move\|lift\|status` | Stroke the touchpad (needs a simulator on) |
 | `screenshot FILE [--scale N] [--grey] [--vt] [--video]` | Save the panel (or the boot console, or the video output) as PNG |
 | `log [-f] [--journal]` | Boot console or systemd journal |
 | `snapshot save\|load\|delete\|list` | Snapshots. Of a stopped instance, its disk. Of a running one, disk and memory: `load` goes back to that moment without a boot |
@@ -160,6 +161,18 @@ that set (under 1 MB). For a kernel or a source revision nobody has built
 yet it compiles them itself inside a throwaway instance, which takes a few
 minutes, once.
 
+- **Buttons and touchpad:** with any simulator on, the guest has the
+  device's `Flipper One Buttons` and `Flipper One Touchpad` as kernel input
+  devices (uinput, `sim/input`), with the names, keys and axes of Flipper's
+  driver. flipctl grabs and reads them as on the device, and `f1emu press`
+  goes through them (`--json` says `"via": "input device"`); without them
+  it uses the device's web page as before. `f1emu touch swipe down 300`,
+  `touch swipe X1 Y1 X2 Y2`, `touch tap` and `touch move X Y` / `lift`
+  stroke the pad (1024 by 800), and dragging across the pad on the photo
+  does the same. flipctl itself uses the pad only on its keyboard screen;
+  lists do not scroll with it. Hosted apps open the pad themselves (the USB
+  keyboard app moved the laptop's pointer with it). Tried on build 2511
+  only. No haptic motor, and the finger's pressure value is a guess.
 - **Wi-Fi:** a virtual Wi-Fi card (`mac80211_hwsim`) and three access points
   around it: `Flipper Lab` (WPA2, password `flipperone`, strong), `Coffee
   Shop Free WiFi` (open, medium) and `HomeNet` (WPA2, weak). Scanning and

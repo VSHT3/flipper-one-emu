@@ -27,6 +27,9 @@ What is left, most useful first within each section.
   there shows only as an empty section. Say it in the page's message line.
 - Just after a resume the page showed NO SIGNAL once and then reconnected
   by itself. Not looked into.
+- A drag on the page's touchpad is sent when it ends, as one straight
+  stroke; following the finger needs a faster path than one command per
+  request.
 - Device colour themes in the page. Open question: which colours, and of
   what, the page or the device in the photo.
 
@@ -104,11 +107,13 @@ the order it would be noticed. The ideas are untried unless they say so.
 
 - The MCU's half: boot and Starting Linux screens, power menu, self check,
   auto power off, MCU settings, recovery. See the MCU entry above.
-- The panel, buttons, touchpad, haptics and LEDs as the kernel's own
-  drivers. The picture is flipctl's remote view and keys go in through its
-  web page; flipctl logs `panel none` and `buttons none yet`. Comes with
-  the full MCU coupling, or with a small display and input module of this
-  project's own.
+- The panel and the haptic motor as the kernel's own drivers. The picture
+  is flipctl's remote view (`panel none`). Buttons and touchpad are uinput
+  devices (`sim/input`), not Flipper's driver; the motor needs a module of
+  this project's own, since uinput refuses its `FF_CUSTOM` effects. The
+  driver's Headset and Software Buttons devices are not made. If the input
+  daemon dies, flipctl keeps dead descriptors until the next `sim on`.
+  Comes with the full MCU coupling.
 - The boot chain: U-Boot, the boot menu, the installer and the recovery
   image. QEMU is handed the kernel and initrd of one profile. The boot menu
   and the installer are initramfs images of their own
