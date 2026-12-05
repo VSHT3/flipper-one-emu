@@ -1761,10 +1761,11 @@ def wifi_join(inst, ssid, password):
         raise Fail(f"the Flipper could not join '{ssid}': {(reason or ['no reason given'])[-1].removeprefix('Error: ')}")
 
 
-# flipctl redraws a breathing or fading LED every 20 ms, but the LED has few steps: at the
-# bottom of a breath one colour stays for a good part of a second. A colour that has not
-# changed for this long stands still.
-LED_STILL_MS = 1500
+# flipctl redraws a breathing or fading LED every 20 ms, but the LED has few steps, fewer
+# the lower the Link brightness: at the bottom of a breath one colour stayed 0.8 s at 50%
+# and 20%, 1.2 s at 10% and 1.7 s at 5%. A colour that has not changed for this long
+# stands still.
+LED_STILL_MS = 2000
 
 
 def board_state(raw):
