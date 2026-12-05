@@ -19,10 +19,32 @@
 
 #include "sdhci.h"
 
+/*
+ * QEMU saves this controller's registers with a snapshot of the machine but not
+ * its PCI configuration. After `f1emu suspend` and the next start the device is
+ * back as it leaves a reset, with no address for its registers and memory
+ * access off; the OS, which knows nothing of that, reads all ones. The first
+ * command then fails before it reaches the card, and the SDHCI core resets the
+ * controller: the moment to put the configuration back. The command is tried
+ * again by the block layer and goes through.
+ */
+static void f1emu_sdhci_reset(struct sdhci_host *host, u8 mask)
+{
+	struct pci_dev *pdev = to_pci_dev(mmc_dev(host->mmc));
+	u16 command;
+
+	pci_read_config_word(pdev, PCI_COMMAND, &command);
+	if (!(command & PCI_COMMAND_MEMORY)) {
+		pci_restore_state(pdev);
+		pci_save_state(pdev);	/* restoring uses the saved state up */
+	}
+	sdhci_reset(host, mask);
+}
+
 static const struct sdhci_ops f1emu_sdhci_ops = {
 	.set_clock		= sdhci_set_clock,
 	.set_bus_width		= sdhci_set_bus_width,
-	.reset			= sdhci_reset,
+	.reset			= f1emu_sdhci_reset,
 	.set_uhs_signaling	= sdhci_set_uhs_signaling,
 };
 
@@ -44,6 +66,7 @@ static int f1emu_sdhci_probe(struct pci_dev *pdev, const struct pci_device_id *i
 	host->ops = &f1emu_sdhci_ops;
 	host->irq = pdev->irq;
 	pci_set_master(pdev);
+	pci_save_state(pdev);
 	pci_set_drvdata(pdev, host);
 	return sdhci_add_host(host);
 }

@@ -683,8 +683,10 @@ def qemu_command(inst, meta, entry, boot, opts):
         cmd += ["-drive", f"if=none,file={inst.dir / 'sd.qcow2'},format=qcow2,id=sd0",
                 "-device", "sdhci-pci", "-device", "sd-card,drive=sd0"]
     if opts["nvme"]:
+        # The M.2 slot is one lane of PCIe 2.1: a port that says so, with the drive behind it.
         cmd += ["-drive", f"if=none,file={inst.dir / 'nvme.qcow2'},format=qcow2,id=nvme0,discard=unmap",
-                "-device", "nvme,drive=nvme0,serial=f1emu"]
+                "-device", "pcie-root-port,id=m2,chassis=1,hotplug=off,x-speed=5,x-width=1",
+                "-device", "nvme,bus=m2,drive=nvme0,serial=f1emu"]
     # The stand-in for the HDMI port: a second screen, with a keyboard and a
     # pointer. Always there, as the port is, and dark until `video_on()` gives
     # the guest its drivers. The remote view shows it, so it needs no window.
