@@ -970,16 +970,18 @@ def cmd_start(a):
         except (Fail, subprocess.TimeoutExpired) as e:
             warn(f"no video output: {e}")
     with open(inst.dir / "viewer.log", "w") as log:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_viewer", "-n", inst.name],
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-    shown = inst.view_url()
-    # The address is printed and opened next: by then the proxy has to answer there.
-    for _ in range(50):
-        try:
-            socket.create_connection((urllib.parse.urlsplit(shown).hostname, opts["port"]), timeout=1).close()
+        viewer = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_viewer", "-n", inst.name],
+                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    # The address is printed and opened next: by then the proxy has to answer there, and
+    # not somebody else who took the port while the OS came up.
+    for _ in range(100):
+        if viewer.poll() is not None or "listening" in (inst.dir / "viewer.log").read_text():
             break
-        except OSError:
-            time.sleep(0.1)
+        time.sleep(0.1)
+    if viewer.poll() is not None:
+        warn(f"the remote view did not start, see {inst.dir / 'viewer.log'}; if port {opts['port']} was taken "
+             "meanwhile, stop this instance and start it again")
+    shown = inst.view_url()
     about = {"generated": f"{password}  (generated; shown this once, `f1emu open` logs in without it)",
              "config": f"the one in {CONFIG}", "kept": "the same as before the restart"}.get(password_from)
     if password:
@@ -2375,6 +2377,8 @@ def cmd_viewer(a):
             pass
 
     server = http_server.ThreadingHTTPServer((state["listen"], state["port"]), Relay)
+    # `f1emu start` waits for this line before it prints the address.
+    print("listening", flush=True)
     server.daemon_threads = True
     server.timeout = 5
     # The QEMU this proxy was started for: a later one gets a proxy of its own.
