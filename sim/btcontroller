@@ -31,7 +31,7 @@ STATE = "/run/f1emu/bluetooth"
 ADDRESS = "02:F1:E0:00:00:00"
 OK = b"\x00"
 # HCI error codes used below.
-UNKNOWN_COMMAND, NO_CONNECTION, PAGE_TIMEOUT, DISALLOWED, INVALID, NOT_ESTABLISHED = 0x01, 0x02, 0x04, 0x0C, 0x12, 0x3E
+UNKNOWN_COMMAND, NO_CONNECTION, PAGE_TIMEOUT, DISALLOWED, INVALID = 0x01, 0x02, 0x04, 0x0C, 0x12
 # LMP features: encryption, role switch; RSSI with inquiry results; LE; extended
 # inquiry response, LE and BR/EDR at once, Secure Simple Pairing; inquiry TX power,
 # extended features. Each one claimed makes the kernel send more at start, so only
@@ -413,32 +413,23 @@ class Controller:
 
     @answers(0x200D)
     def le_connect(self, params):
+        # The radio asks for as long as the host lets it: the kernel gives up after a few
+        # seconds and cancels. A failure reported here by itself the kernel does not hand
+        # on, and whoever asked for the connection would wait for good.
         if self.le_connecting:
             return DISALLOWED
-        token = self.le_connecting = [params[5:12]]
-        around = {b"\x01" + bdaddr(device["address"]) for device in LE_DEVICES}
-        # To one device, or with the filter policy set to the first heard of the accept
-        # list. One of the devices here is heard and then does not answer; for any
-        # other the radio keeps listening until the host gives up and cancels.
-        wanted = sorted(self.accept & around)[:1] if params[4] else [peer for peer in token if peer in around]
-        if wanted:
-            token[0] = wanted[0]
-            self.after(1.0, lambda: self.le_connected(token, NOT_ESTABLISHED))
+        self.le_connecting = params[5:12]
         return 0
 
     @answers(0x200E)
     def le_connect_cancel(self, params):
-        token = self.le_connecting
-        if not token:
+        peer = self.le_connecting
+        if not peer:
             return bytes((DISALLOWED,))
-        self.after(0, lambda: self.le_connected(token, NO_CONNECTION))
+        self.le_connecting = None
+        # LE Connection Complete: unknown connection, no handle, as central, the peer; no parameters.
+        self.after(0, lambda: self.event(0x3E, b"\x01" + struct.pack("<BHB", NO_CONNECTION, 0, 0) + peer + bytes(7)))
         return OK
-
-    def le_connected(self, token, status):
-        if self.le_connecting is token:
-            self.le_connecting = None
-            # LE Connection Complete: status, no handle, as central, the peer; no parameters.
-            self.event(0x3E, b"\x01" + struct.pack("<BHB", status, 0, 0) + token[0] + bytes(7))
 
     @answers(0x2010)
     def le_accept_clear(self, params):
