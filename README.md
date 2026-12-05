@@ -69,7 +69,7 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 
 | Command | What it does |
 |---|---|
-| `start` | Boot. Options: `--build`, `--variant`, `--profile`, `--kernel`, `-m`, `-c`, `-p`, `--ssh-port`, `--listen`, `--password [TEXT]`, `--forward`, `--no-network`, `--no-audio`, `--mic`, `--sim`, `--video`, `--sd SIZE\|none`, `--nvme SIZE\|none`, `--disk-size`, `--ephemeral`, `--open browser\|app\|none`, `--display gtk`, `--append`, `--qemu-arg`, `-n NAME` |
+| `start` | Boot. Options: `--build`, `--variant`, `--profile`, `--kernel`, `--boot-menu`, `-m`, `-c`, `-p`, `--ssh-port`, `--listen`, `--password [TEXT]`, `--forward`, `--no-network`, `--no-audio`, `--mic`, `--audio-sink NAME`, `--audio-source NAME`, `--sim`, `--video`, `--sd SIZE\|none`, `--nvme SIZE\|none`, `--disk-size`, `--ephemeral`, `--open browser\|app\|none`, `--display gtk`, `--append`, `--qemu-arg`, `-n NAME` |
 | `stop [--force] [--all]`, `suspend` | Clean shutdown, or kill; `suspend` (`stop --suspend`) keeps the running state for the next start |
 | `restart [--reset]` | Stop and start again with the options of the last start; `--reset` erases the disk in between |
 | `ssh [--root] [-- CMD]` | Shell in the guest (`user` has passwordless sudo) |
@@ -83,6 +83,7 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 | `sim modem --signal N --operator NAME --tech lte\|5gnr --radio on\|off --card physical\|esim` | Set what the 5G modem reports, its radio switch and which SIM it is on |
 | `sim wifi`, `sim wifi join NAME [PASSWORD]`, `sim wifi leave` | The networks the Flipper hears; join or leave one as its own Wi-Fi page would |
 | `sim gpio [LINE 0\|1]` | List the GPIO port's lines, or put a level on one from outside |
+| `sim jack none\|headphones\|headset`, `sim jack press a\|b\|c\|d` | Plug the 3.5 mm jack; press a key of the headset |
 | `sim usba none\|stick\|serial\|keyboard [TEXT]` | Plug a pretend flash drive, serial adapter or keyboard into USB-A |
 | `sim laptop on\|off\|run CMD` | A pretend laptop on ETH1 that gets its internet from the Flipper |
 | `sim pcap FILE [--seconds N]` | Capture the simulated Wi-Fi air, WPA2 handshakes included |
@@ -280,6 +281,30 @@ minutes, once.
   copies, Ctrl+Shift+V pastes. Unplugging the laptop or stopping the
   Flipper ends the shell and says so. Tried on build 2511 in headless Brave
   only: no real keyboard, mouse selection, input method or other browser.
+- **Sound and the 3.5 mm jack:** the guest's sound server gets the names
+  the device's codec (NAU8822) has, which flipctl and the apps ask for by
+  name, and a two-channel microphone source: the built-in microphone left,
+  a headset's right. `--audio-sink NAME` and `--audio-source NAME` choose
+  which sink and source of the PC they are tunnelled to. `sim jack
+  headphones` or `headset` plugs the jack, as switches of the driver's
+  `Flipper One Headset` input device (with any simulator on), and `sim jack
+  press a` presses a headset key. There is still no ALSA card and no codec
+  for the NAU8822 Bring-up app. The agent that wrote this stopped before
+  reporting what it had tested; checked afterwards on build 2511 only that
+  the jack commands run, the input device exists and `sim status` shows the
+  jack. Sound through the renamed ends was not listened to.
+- **Boot menu and profile switch:** `f1emu start --boot-menu` runs
+  Flipper's own boot menu (downloaded with the build, 9 MB) in QEMU, drawn
+  in the terminal; arrows and Enter choose a profile, and after its
+  countdown it boots the marked one, which is the instance's profile from
+  then on. In a running instance the device's Settings, OS Profiles menu
+  can start another profile: the OS's `boot-profile` needs the board's
+  device tree, so a stand-in hands the request to `f1emu`, which starts the
+  instance again with that profile. Checked on build 2511: the menu booted
+  its default (Desktop) untouched, and `boot-profile @Router` in the guest
+  brought the instance back as Router with its simulators. Not checked:
+  choosing in the menu with keys, the switch from the device's menu itself,
+  U-Boot, the installer and the recovery image.
 - **Video output:** every instance has a screen, a keyboard and a pointer on
   its video port. `f1emu start --video`, `sim on video` or **Turn on** in the
   remote view loads the drivers for them. The picture is shown in the remote

@@ -127,12 +127,12 @@ the order it would be noticed. The ideas are untried unless they say so.
   driver's Headset and Software Buttons devices are not made. If the input
   daemon dies, flipctl keeps dead descriptors until the next `sim on`.
   Comes with the full MCU coupling.
-- The boot chain: U-Boot, the boot menu, the installer and the recovery
-  image. QEMU is handed the kernel and initrd of one profile. The boot menu
-  and the installer are initramfs images of their own
-  (`flipperos-boot-menu`, `flipperos-installer-initramfs`) and could be
-  started the same way. Switching profile from the device's menu was never
-  tried here.
+- The boot chain: `start --boot-menu` runs Flipper's boot menu and the
+  device's OS Profiles menu can switch profile (through a stand-in for
+  `boot-profile`). The work stopped there, unreported: choosing with keys
+  in the menu and the switch from the device's own menu were not checked
+  again, and U-Boot, the installer (`flipperos-installer-initramfs`) and
+  the recovery image were not tried.
 - Profiles: all five boot and were looked at on build 2511 (see the video
   output and Router entries above).
 - USB host ports: USB-A takes a pretend flash drive, serial adapter or
@@ -166,10 +166,13 @@ the order it would be noticed. The ideas are untried unless they say so.
 - Video: HDMI and DisplayPort are one QEMU screen with no GPU behind it;
   no CEC, no 4K timing, no hot-plug as the OS would see it on a cable. The
   NPU has nothing to stand in for it.
-- Sound hardware: the guest's PipeWire is tunnelled to the PC, so there is
-  no NAU8822 codec, no headphone jack to plug, no speaker switch. The
-  NAU8822 Bring-up app has nothing to talk to. `snd-dummy` or `snd-aloop`
-  would at least give ALSA a card.
+- Sound hardware: the guest's sound has the codec's names and the jack can
+  be plugged (`sim jack`), but the work stopped unreported: nothing was
+  listened to afterwards, and the tunnel with `--audio-sink` and
+  `--audio-source` was not checked again. Still no ALSA card, so the
+  NAU8822 Bring-up app has nothing to talk to (`snd-dummy` or `snd-aloop`
+  would at least give ALSA a card), no speaker switch, and the jack is not
+  on the page.
 - microSD and M.2: a command to pull and insert the card while running
   (QEMU's `eject` / `change` on `sd0` do it; tried by hand); the card and
   the SSD on the remote-view page; a SATA drive in M.2 (`ahci` is in the
