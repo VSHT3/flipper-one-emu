@@ -18,6 +18,10 @@ cd /root/k
 curl -fsSL --retry 8 --retry-delay 20 -o /root/k.tar.gz "https://github.com/flipperdevices/flipper-linux-kernel/archive/$SHA.tar.gz"
 tar xzf /root/k.tar.gz --strip-components=1
 rm /root/k.tar.gz
+# test_power gives its battery's temperature as 26, meaning degrees, but the
+# property counts tenths of a degree: the OS showed 2.6 °C. No parameter sets
+# it. 25 °C is where Flipper's own model of the gauge starts.
+sed -i 's/val->intval = 26;/val->intval = 250;/' drivers/power/supply/test_power.c
 cp "/boot/config-$REL" .config
 scripts/config -m MAC80211_HWSIM -m TEST_POWER -m WWAN_HWSIM -m VETH -m DRM_VIRTIO_GPU -m VIRTIO_INPUT -m USB_DUMMY_HCD
 make olddefconfig >/dev/null
