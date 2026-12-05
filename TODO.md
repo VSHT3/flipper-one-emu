@@ -4,10 +4,12 @@ What is left, most useful first within each section.
 
 ## Remote view (web UI)
 
-- The video output with the Desktop profile: the picture and the input were
-  tested with a test pattern only, never with the KDE session.
-- Minimal profile: put a text console on the video output, so there is
-  something to see and type into.
+- The video output: Kodi (TV-Media-Box) is slow, one frame in ten seconds,
+  for want of a fast OpenGL in the image; `screenshot --vt` freezes once
+  the console has moved to the video output; the page's big view was not
+  clicked in a browser with a desktop on it. Desktop and TV were not tried
+  together with the simulators. The settings for it stay on the
+  instance's disk in `/etc`.
 - The terminal on a laptop: no mouse reporting to programs, lines are not
   rewrapped on resize; not tried in a real browser by hand. The side
   column scrolls sideways by a few pixels (the Emulator row's buttons).
@@ -69,8 +71,10 @@ What is left, most useful first within each section.
   source at hand was a silent one. Nobody has heard it work.
 - Never tried: Fedora, an ARM64 host with KVM, a browser other than the one
   used for testing.
-- Router profile: its two access points (`router-ap-5g`, `router-ap-2g`)
-  fail without a Wi-Fi card and were not tried with the simulated one.
+- Router profile: the 2.4 GHz fallback and the 6 GHz profile were not
+  tried; the NAT table its LAN loses at boot is put back only by `sim on
+  wifi|laptop`; `sim wifi` lists the Flipper's own access point at 0%, and
+  the page still offers Join, which would take the card out of AP mode.
 
 ## Simulated hardware
 
@@ -129,9 +133,8 @@ the order it would be noticed. The ideas are untried unless they say so.
   (`flipperos-boot-menu`, `flipperos-installer-initramfs`) and could be
   started the same way. Switching profile from the device's menu was never
   tried here.
-- Profiles: Minimal is the one used. Router was looked at as far as its
-  uplink and LAN bridge; Desktop, TV-Media-Box and No-Graphics hardly at
-  all.
+- Profiles: all five boot and were looked at on build 2511 (see the video
+  output and Router entries above).
 - USB host ports: USB-A takes a pretend flash drive, serial adapter or
   keyboard (`sim usba`); USB-C2 nothing. Not looked at: what flipctl's Disk
   Info and the apps make of them, typing with the pretend keyboard, the

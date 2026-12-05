@@ -272,8 +272,21 @@ minutes, once.
   its video port. `f1emu start --video`, `sim on video` or **Turn on** in the
   remote view loads the drivers for them. The picture is shown in the remote
   view; click it to use it with mouse and keyboard. The Desktop profile's KDE
-  session appears there after a minute or two; it is slow. The Minimal
-  profile has no desktop, so its screen stays dark until an app draws on it.
+  session appears there about a minute after the screen is turned on;
+  `f1emu` makes KWin and Qt Quick paint in software, because the image's
+  OpenGL without a graphics processor is too slow to use. TV-Media-Box
+  shows Kodi after about 40 seconds, which needs OpenGL and so redraws only
+  every ten seconds or so. Minimal and Router show the text console with a
+  login prompt (user, password user); kernel messages go to the twelfth
+  console, Alt+F12. No-Graphics has the output switched off, as on the
+  device. These settings are written to the instance's disk (`/etc`), the
+  one place the simulators leave something behind. On the Router profile
+  `--sim wifi` brings up the Flipper's own access point
+  (`FlipperOne_5GHz_…`) on the simulated card, and the pretend phone joins
+  it and has its internet through the Flipper. Tried on build 2511 with
+  keys and mouse sent to the page's input address, not clicked in a
+  browser: a command typed into Konsole and into the console, menu keys in
+  Kodi.
 
 In the remote view the cables are shown at the device's real ports. ETH1
 plugs in with a click, USB-C1 asks what to plug in. The lights follow the
@@ -294,8 +307,8 @@ simulated state:
 
 Tested in the page on build 2494, Minimal profile: every control of the
 column, live snapshots, factory reset, shut down, and mouse and keyboard
-reaching the guest's input devices. Not tested: the video output with the
-Desktop profile's session, and more than one browser. On build 2511 the
+reaching the guest's input devices. Not tested: more than one browser. On
+build 2511 the
 simulators were checked on the device's own screens (Network menu, the 5G
 Modem pages with radio switch, SIM switch and antennas, status bar, USB
 Analyzer, USB Keyboard) and with `sim status`. In the page on 2511, in
