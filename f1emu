@@ -1210,12 +1210,14 @@ def cmd_start(a):
         # the OS gives back only once no unit has failed; in QEMU one always has (the
         # USB gadget, for want of a port), and three starts later the profile would
         # count as bad. The OS answers, so the entry is blessed with the OS's own tool.
-        said = inst.ssh("findmnt -no FSROOT /; flipper-bless-boot >/dev/null 2>&1", root=True, timeout=60, check=False)
-        chosen = (said.stdout.split() or [""])[0].removeprefix("/@")
         try:
+            said = inst.ssh("findmnt -no FSROOT /; flipper-bless-boot >/dev/null 2>&1", root=True, timeout=60, check=False)
+            chosen = (said.stdout.split() or [""])[0].removeprefix("/@")
             entry = pick_entry(meta, chosen, a.kernel)
             inst.save(profile=entry["profile"], kernel=entry["version"])
             say(f"The boot menu started profile {entry['profile']}")
+        except subprocess.TimeoutExpired:
+            warn(f"the OS did not say which profile the boot menu started; f1emu takes it for {entry['profile']}")
         except Fail:
             warn(f"the boot menu started '{chosen}', which the image of build {meta['name']} does not have; "
                  f"a start without --boot-menu boots {entry['profile']}")
