@@ -163,13 +163,12 @@ the order it would be noticed. The ideas are untried unless they say so.
   no NAU8822 codec, no headphone jack to plug, no speaker switch. The
   NAU8822 Bring-up app has nothing to talk to. `snd-dummy` or `snd-aloop`
   would at least give ALSA a card.
-- microSD: no slot. flipctl and the gadget scripts look for
-  `/dev/mmcblk0`; QEMU's `virt` machine has no SD controller this kernel is
-  known to drive. A second virtio disk would be storage, but not under
-  that name.
-- The M.2 slot as a slot: only the 5G modem is pretended. An NVMe or SATA
-  drive would need QEMU's PCIe to work with this kernel without ACPI, which
-  was not checked.
+- microSD and M.2: a command to pull and insert the card while running
+  (QEMU's `eject` / `change` on `sd0` do it; tried by hand); the card and
+  the SSD on the remote-view page; a SATA drive in M.2 (`ahci` is in the
+  image); UHS speeds for the card (it does 7 to 9 MB/s); other QEMU
+  versions and KVM. `f1emu snapshot save` on a stopped instance covers the
+  system disk only, not the card or the drive (read from the code).
 - LoRa and SDR modules: the LoRa module is to carry MeshCore, Meshtastic
   and Reticulum; nothing of it is in the OS yet. The SDR module's chip is
   not decided.

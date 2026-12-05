@@ -69,7 +69,7 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 
 | Command | What it does |
 |---|---|
-| `start` | Boot. Options: `--build`, `--variant`, `--profile`, `--kernel`, `-m`, `-c`, `-p`, `--ssh-port`, `--listen`, `--password [TEXT]`, `--forward`, `--no-network`, `--no-audio`, `--mic`, `--sim`, `--video`, `--disk-size`, `--ephemeral`, `--open browser\|app\|none`, `--display gtk`, `--append`, `--qemu-arg`, `-n NAME` |
+| `start` | Boot. Options: `--build`, `--variant`, `--profile`, `--kernel`, `-m`, `-c`, `-p`, `--ssh-port`, `--listen`, `--password [TEXT]`, `--forward`, `--no-network`, `--no-audio`, `--mic`, `--sim`, `--video`, `--sd SIZE\|none`, `--nvme SIZE\|none`, `--disk-size`, `--ephemeral`, `--open browser\|app\|none`, `--display gtk`, `--append`, `--qemu-arg`, `-n NAME` |
 | `stop [--force] [--all]`, `suspend` | Clean shutdown, or kill; `suspend` (`stop --suspend`) keeps the running state for the next start |
 | `restart [--reset]` | Stop and start again with the options of the last start; `--reset` erases the disk in between |
 | `ssh [--root] [-- CMD]` | Shell in the guest (`user` has passwordless sudo) |
@@ -245,6 +245,19 @@ minutes, once.
   the guest drives, and `sim gpio GPIO_A3 1` puts a level on a pin from
   outside. Not there: the port's I2C, UART, SPI and PWM, the two MCU pins,
   pull-ups. Tested on build 2511 only.
+- **microSD card and M.2 SSD:** `f1emu start --sd 8G` puts an empty microSD
+  card in the slot (`/dev/mmcblk0`), `--nvme 64G` an NVMe SSD in the M.2
+  slot (`/dev/nvme0n1`, behind a one-lane PCIe port). Each is a file of the
+  instance and stays in for later starts, with what was written to it,
+  until `--sd none` or `--nvme none`; `f1emu status` shows them. They need
+  two modules of the simulator set (the driver of QEMU's PCI bus and this
+  project's `sim/f1emu_sdhci.c`), loaded after boot; without the options
+  nothing is loaded. Tried on build 2511 with QEMU 11.1 only: both were
+  partitioned, formatted, mounted, written and read back, and they survive
+  `stop`, `restart` and `suspend`. System Info lists the card, Disk Info
+  shows its space once mounted, Disk Benchmark lists both. The card is slow
+  (7 to 9 MB/s) and takes no discards. Nothing in the OS mounts a card by
+  itself, and its Files screen says "Not implemented".
 - **Laptop on ETH1:** a second machine on a virtual cable. The Flipper shares
   its connection with it, and `sim laptop run` runs commands on it. **Open a
   terminal** in the page docks a shell on a plugged-in laptop (ETH1 or

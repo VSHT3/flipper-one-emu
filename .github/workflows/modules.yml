@@ -16,6 +16,7 @@ on:
     paths:
       - sim/build.sh
       - sim/f1emu_sim.c
+      - sim/f1emu_sdhci.c
       - .github/workflows/modules.yml
 
 permissions:
