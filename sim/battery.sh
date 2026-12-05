@@ -1,8 +1,10 @@
 #!/bin/sh
 # f1emu: lets the pretend battery empty and fill as a real one would. The fake
 # battery only ever reports the numbers it was given, so this adds up the power
-# flowing in or out and moves the level to match.
-# Run as `battery.sh SPEED`: SPEED times faster than a real battery.
+# flowing in or out and moves the level to match. It also turns the Flipper off
+# when the battery is empty.
+# Run as `battery.sh SPEED`: SPEED times faster than a real battery, 0 for a
+# level that stays where it is put.
 D=/run/f1emu
 P=/sys/module/test_power/parameters
 SPEED=${1:-1}
@@ -34,4 +36,15 @@ while sleep $STEP; do
   # At either end there is nothing left to add up.
   if [ "$level" -ge 100 ] || [ "$level" -le 0 ]; then acc=0; fi
   [ "$level" = "$was" ] || echo "$level" > $P/battery_capacity
+  # An empty pack with nothing charging it: the device goes off. The OS does not
+  # do that itself (its UPower is told to ignore an empty battery and flipctl
+  # has no warning); on the device the pack's protection cuts the power. Here
+  # the OS is shut down properly, as `f1emu stop` does it, so its disk is left
+  # whole. Told by the current, like everything here. The line on the console
+  # is how f1emu knows why the guest went away; keep its wording.
+  if [ "$level" -le 0 ] && [ "$(cat $P/battery_current)" -lt 0 ]; then
+    echo "f1emu: battery empty, powering off" | tee /dev/hvc0 | logger -t f1emu
+    systemctl poweroff
+    exit
+  fi
 done

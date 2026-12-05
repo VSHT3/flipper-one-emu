@@ -824,7 +824,7 @@ def cmd_start(a):
             opts |= state["machine"]
     inst.save(build=meta["name"], variant=meta["variant"], profile=entry["profile"], kernel=entry["version"],
               port=opts["port"], ssh_port=opts["ssh_port"], guest_port=opts["guest_port"], listen=listen,
-              ephemeral=a.ephemeral, start_args=a.start_args,
+              ephemeral=a.ephemeral, start_args=a.start_args, ended=None,
               machine={key: opts[key] for key in ("memory", "cpus", "append", "network", "qemu_arg")})
     cmd = qemu_command(inst, meta, entry, boot, opts)
     if a.print_command:
@@ -957,11 +957,13 @@ def cmd_status(a):
             line += f" {inst.view_url()}  ssh :{s['ssh_port']}" + ("  (ephemeral)" if s.get("ephemeral") else "")
         elif inst.disk.exists():
             line += f" disk {inst.disk.stat().st_size / 1e6:.0f} MB of changes"
+        if not up and s.get("ended") in ENDED:
+            line += f"  ({ENDED[s['ended']]})"
         print(line)
         listed.append({"name": inst.name, "running": up, "suspended": bool(s.get("suspended")) and not up,
                        "build": s["build"], "profile": s["profile"],
                        "url": inst.view_url() if up else None, "ssh_port": s["ssh_port"] if up else None,
-                       "ephemeral": bool(s.get("ephemeral"))})
+                       "ephemeral": bool(s.get("ephemeral")), "ended": None if up else s.get("ended")})
     return listed
 
 
@@ -1377,6 +1379,11 @@ USB_STATES = {
     # A laptop both powers the Flipper, modestly, and is the computer on its USB link.
     "laptop": ("off", "on", "charging", 450000),
 }
+# What battery.sh writes on the guest's console before it turns an empty Flipper off,
+# and what `f1emu status` then says of the instance. The simulators do not outlive the
+# guest, so the next start loads the battery anew, at test_power's own 50%.
+BATTERY_EMPTY = "f1emu: battery empty"
+ENDED = {"battery": "its battery ran empty; the next start has it half full again"}
 SIM_STATE = r"""
 p=/sys/module/test_power/parameters
 echo eth0=$(cat /sys/class/net/end0/carrier 2>/dev/null)
@@ -1497,10 +1504,22 @@ def cmd_sim_pack(a):
 
 
 def battery_clock(speed):
-    """Shell for the guest: let the battery empty and fill this many times faster than a real one, 0 not at all."""
+    """Shell for the guest: let the battery empty and fill this many times faster than a real one, 0 not at all.
+
+    The script runs at 0 as well: it is also what turns an empty Flipper off.
+    """
     return ("{ kill $(cat /run/f1emu/battery.pid 2>/dev/null) 2>/dev/null; rm -f /run/f1emu/battery.pid; "
             f"echo {speed} > /run/f1emu/battery_speed; "
-            + (f"(setsid sh /run/f1emu/battery.sh {speed} >/dev/null 2>&1 &); " if speed else "") + "}")
+            f"(setsid sh /run/f1emu/battery.sh {speed} >/dev/null 2>&1 &); }}")
+
+
+def usb_plug(what):
+    """Shell for the guest, run among test_power's parameters: put this (a key of USB_STATES) into USB-C1."""
+    mains, usb, status, current = USB_STATES[what]
+    return (f"echo {mains} > ac_online && echo {usb} > usb_online && "
+            f"echo {status} > battery_status && echo {current} > battery_current && "
+            f"echo {what} > /run/f1emu/cable && echo {current} > /run/f1emu/cable_current && "
+            f"sh /run/f1emu/usbpc.sh {'up' if what == 'laptop' else 'down'} 2>&1")
 
 
 def sim_on(inst, kinds):
@@ -1831,6 +1850,10 @@ def cmd_sim(a):
         sim_on(inst, sim_kinds(a.values))
     elif a.action == "battery":
         sets = []
+        if a.charging or a.discharging:
+            # The same as a charger in USB-C1, or the plug pulled: the level goes by the
+            # current, and so does whether an empty Flipper turns itself off.
+            sets.append(usb_plug("charger" if a.charging else "none"))
         if first:
             if not first.isdigit() or not 0 <= int(first) <= 100:
                 raise Fail("the battery level is a number from 0 to 100")
@@ -1840,28 +1863,23 @@ def cmd_sim(a):
                 # takes again what the source in USB-C1 gives.
                 sets.append("{ c=$(cat /run/f1emu/cable_current); [ \"$c\" -le 0 ] || "
                             "{ echo charging > battery_status && echo $c > battery_current; }; }")
-        if a.charging or a.discharging:
-            sets.append(f"echo {'on' if a.charging else 'off'} > ac_online")
-            sets.append(f"echo {'charging' if a.charging else 'discharging'} > battery_status")
         if a.speed is not None:
             if not 0 <= a.speed <= 3600:
                 raise Fail("the speed is a number from 0 (the level stays put) to 3600")
             sets.append(battery_clock(a.speed))
         if not sets:
             raise Fail("give a level, --speed, --charging or --discharging")
-        done = inst.ssh("cd /sys/module/test_power/parameters && " + " && ".join(sets), root=True, check=False)
+        done = inst.ssh("cd /sys/module/test_power/parameters && " + " && ".join(sets) + " && cat battery_current",
+                        root=True, timeout=60, check=False)
         if done.returncode:
             raise Fail("the simulated battery is not loaded; run `f1emu sim on battery`")
-        say("Battery set")
+        draining = done.stdout.split()[-1].startswith("-")
+        say("Battery set" + ("; empty with nothing charging it, the Flipper turns itself off within seconds"
+                             if first and int(first) == 0 and draining else ""))
     elif a.action == "usb":
         if first not in USB_STATES:
             raise Fail(f"say what is plugged into USB-C: {', '.join(USB_STATES)}")
-        mains, usb, status, current = USB_STATES[first]
-        done = inst.ssh(f"cd /sys/module/test_power/parameters && echo {mains} > ac_online && echo {usb} > usb_online && "
-                        f"echo {status} > battery_status && echo {current} > battery_current && "
-                        f"echo {first} > /run/f1emu/cable && echo {current} > /run/f1emu/cable_current && "
-                        f"sh /run/f1emu/usbpc.sh {'up' if first == 'laptop' else 'down'} 2>&1",
-                        root=True, timeout=60, check=False)
+        done = inst.ssh("cd /sys/module/test_power/parameters && " + usb_plug(first), root=True, timeout=60, check=False)
         if done.returncode:
             raise Fail(done.stdout.strip()[-300:] or "the simulated battery is not loaded; run `f1emu sim on battery`")
         say({"none": "USB-C unplugged", "charger": "Charger plugged in", "device": "Flipper is powering a device",
@@ -2126,8 +2144,23 @@ def cmd_viewer(a):
     server = http_server.ThreadingHTTPServer((state["listen"], state["port"]), Relay)
     server.daemon_threads = True
     server.timeout = 5
-    while inst.running():
+    # The QEMU this proxy was started for: a later one gets a proxy of its own.
+    pid = inst.pid()
+    while pid and inst.pid() == pid:
         server.handle_request()
+    if not inst.running():
+        # The guest went off by itself: its battery ran empty, or it was shut down from
+        # inside. Leave what `f1emu stop` leaves: no shared folder, no sound tunnel, no
+        # SSH connection. A stop that got here first has done all of it already, and
+        # then nothing is written to the instance's state from two sides.
+        if inst.state.get("mounts"):
+            unmount_all(inst)
+        audio_off(inst)
+        inst.ssh_hangup()
+        inst.pid_file.unlink(missing_ok=True)
+        if inst.console.exists() and BATTERY_EMPTY.encode() in inst.console.read_bytes():
+            inst.save(ended="battery")
+            notify(f"The battery of '{inst.name}' ran empty and the Flipper turned itself off")
 
 
 # ---------- automation ----------
@@ -2533,10 +2566,11 @@ def main():
                    "battery: level 0-100; usb: none, charger, device or laptop; laptop: on, off or run COMMAND; "
                    "wifi: nothing (the networks in range), join NAME [PASSWORD] or leave; "
                    "gpio: nothing to list the port's lines, or LINE 0|1 to put a level on one; pcap: file to save")
-    s.add_argument("--charging", action="store_true", help="battery: plugged in")
-    s.add_argument("--discharging", action="store_true", help="battery: on battery power")
+    s.add_argument("--charging", action="store_true", help="battery: a charger in USB-C1, as `sim usb charger`")
+    s.add_argument("--discharging", action="store_true", help="battery: nothing in USB-C1, as `sim usb none`")
     s.add_argument("--speed", type=int, metavar="N", help="battery: empty and fill N times faster than a real one "
-                   "(default 1; 0 keeps the level where it is set)")
+                   "(default 1; 0 keeps the level where it is set). Empty with nothing charging it, the "
+                   "Flipper turns itself off")
     s.add_argument("--signal", type=int, help="modem: signal quality 0-100")
     s.add_argument("--operator", help="modem: network name")
     s.add_argument("--tech", choices=("lte", "5gnr"), help="modem: access technology")
