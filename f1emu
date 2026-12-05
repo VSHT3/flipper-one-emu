@@ -703,7 +703,7 @@ def loopback(host):
 
 def page_hash(password, salt):
     # Slow on purpose: a guess at a chosen password costs a tenth of a second.
-    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200_000).hex()
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 600_000).hex()
 
 
 def page_auth(password):
@@ -2154,26 +2154,27 @@ def cmd_viewer(a):
                 return True
         return False
 
-    def key_ok(key, who):
-        """Whether `key` logs in: the ticket of `f1emu open`, once, or the password."""
+    def refused(key, who):
+        """Why `key` does not log in, as (status, words); None if it does. It does if it
+        is the ticket of `f1emu open`, once, or the password."""
         try:
             if time.time() - ticket.stat().st_mtime < 60 and hmac.compare_digest(ticket.read_bytes(), key.encode()):
                 # Of two requests with the same ticket only one gets to remove it.
                 ticket.unlink()
-                return True
+                return None
         except OSError:
             pass
         # One check at a time, and none for a second after a wrong one from the same
         # address: guessing stays slow and never takes more than one processor.
         with trying:
             if wait.get(who, 0) > time.monotonic():
-                return False
+                return 429, "Too many tries; wait a second."
             if page_auth_ok(auth, key):
-                return True
+                return None
             if len(wait) > 1000:
                 wait.clear()
             wait[who] = time.monotonic() + 1
-            return False
+            return 401, "That is not the password."
 
     def sim_json():
         with lock:
@@ -2220,36 +2221,36 @@ def cmd_viewer(a):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def login(self, to, note="", again=False):
+        def login(self, to, note="", again=False, status=401):
             page = (LOGIN_PAGE.replace("@TO@", to).replace("@NOTE@", f"\n<p>{note}</p>" if note else "")
                     .replace("@AGAIN@", f'\n<meta http-equiv="refresh" content="0;url={to}">' if again else ""))
-            self.answer(page.encode(), "text/html; charset=utf-8", 401)
+            self.answer(page.encode(), "text/html; charset=utf-8", status)
+
+        def enter(self, key, to, onward):
+            no = refused(key, self.client_address[0])
+            if no:
+                self.login(to, no[1], status=no[0])
+            else:
+                self.go(onward, session())
 
         def admitted(self, path):
             """With a password on the view: whether this request may pass. One that may not
             is answered here: logged in and sent on, or 401 (with the login page for a GET)."""
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
-            who = self.client_address[0]
             # `to` goes into the login page and into Location.
             to = path if re.fullmatch(r"/(?!/)[\w./-]*", path) else "/"
             if self.command == "GET" and "key" in query:
-                if key_ok(query["key"][0], who):
-                    # Not straight to the page: after a click on a link in another website
-                    # the browser follows a redirect without this SameSite=Strict cookie.
-                    # ARRIVED is answered with a redirect to the page if the cookie came,
-                    # else with a login page that goes there by itself, which sends it.
-                    self.go(f"{to}?{ARRIVED}", session())
-                else:
-                    self.login(to, "That is not the password.")
+                # Not straight to the page: after a click on a link in another website
+                # the browser follows a redirect without this SameSite=Strict cookie.
+                # ARRIVED is answered with a redirect to the page if the cookie came,
+                # else with a login page that goes there by itself, which sends it.
+                self.enter(query["key"][0], to, f"{to}?{ARRIVED}")
             elif self.command == "POST" and path == "/f1emu/login":
                 size = min(4096, int(self.headers.get("Content-Length") or 0))
                 form = urllib.parse.parse_qs(self.rfile.read(size).decode(errors="replace"))
                 to = form.get("to", ["/"])[0]
                 to = to if re.fullmatch(r"/(?!/)[\w./-]*", to) else "/"
-                if key_ok(form.get("key", [""])[0], who):
-                    self.go(to, session())
-                else:
-                    self.login(to, "That is not the password.")
+                self.enter(form.get("key", [""])[0], to, to)
             elif not session_ok(self.headers.get("Cookie")):
                 if self.command == "GET":
                     self.login(to, again=ARRIVED in query)
