@@ -1986,6 +1986,8 @@ def sim_state(inst):
         # How many times faster than a real one the battery empties and fills; 0 is not at all.
         "speed": int(raw["speed"] or 0),
         "video": raw["video"] == "1",
+        # The No-Graphics profile has the port switched off: nothing to turn on (video_on).
+        "video_off": inst.state.get("profile") == "No-Graphics",
         "operator": raw["operator"] or "Test Network",
         "tech": raw["tech"] or "5gnr",
         # The card the SIM selector is on, and whether the M.2 slot's radio switch is on.

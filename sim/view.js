@@ -718,6 +718,9 @@
     which.hidden = !(state.eth1 && usbLaptop);
     shellRow.hidden = !(state.eth1 || usbLaptop);
     videoRow.hidden = Boolean(state.video);
+    // The No-Graphics profile has the port switched off.
+    videoRow.firstChild.textContent = state.video_off ? 'Switched off in this profile' : 'No screen attached';
+    videoOn.hidden = Boolean(state.video_off);
     stage.hidden = !state.video;
   }
   let away = false;
