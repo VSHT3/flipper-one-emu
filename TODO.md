@@ -152,9 +152,13 @@ the order it would be noticed. The ideas are untried unless they say so.
   (`current_now`, `voltage_now`, which flipctl reads every second on the
   idle screen). The CPU temperature on the idle screen wants a thermal zone
   `package-thermal`.
-- Bluetooth: none. The kernel's virtual controller (`hci_vhci`, if it can
-  be built as a module like the others) with BlueZ's emulator behind it
-  would give the OS an adapter and pretend devices around it.
+- Bluetooth: no connections or pairing either way (it would need L2CAP,
+  ATT and SMP in `sim/btcontroller`); a pretend host that pairs with the
+  keyboard app; the adapter on the page; a `sim bluetooth` command to add
+  or remove devices. System Info shows `-` for the adapter's maker.
+- An instance whose directory path is long (over about 85 characters)
+  cannot have the shared SSH connection: the socket's path passes the
+  107 bytes a Unix socket may have. Put the sockets somewhere short.
 - Wi-Fi as on the device: monitor mode on the simulated card did not
   capture 2.4 and 5 GHz frames when tried (6 GHz did); unfinished. The 5
   and 6 GHz networks were joined from the command line only. The apps that

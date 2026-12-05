@@ -235,6 +235,18 @@ minutes, once.
   `mmcli`, `qmicli` and `nmcli` instead; those get stand-ins for the three
   and a fixed address, show `lte` on the RSRP line instead of a number, and
   have neither switch. That path was not booted again after these changes.
+- **Bluetooth:** `f1emu sim on bluetooth` (part of `--sim all`) gives the OS
+  an adapter, `hci0`, with its rfkill switch: the kernel's virtual
+  controller (`hci_vhci`) with a small controller of this project behind it
+  (`sim/btcontroller`, Bluetooth 4.2, BR/EDR and Low Energy). BlueZ powers
+  it on. Three pretend devices are in range: `bluetoothctl scan on` finds
+  *Simulated Keyboard* and *Simulated Heart Rate* (Low Energy) and
+  *Simulated Headphones* (BR/EDR). System Info shows the adapter and its
+  address, and the USB BT Keyboard Touchpad app advertises over it.
+  `f1emu sim status` says whether it is powered, scanning or advertising.
+  Nothing can be connected or paired, in either direction: an attempt fails
+  or times out. The remote-view page does not show Bluetooth. Tried on
+  build 2511 only.
 - **Network LEDs and GPIO port:** with any simulator on, the guest has the
   device's four RGB LEDs (`/sys/class/leds/flipper-one:rgb:eth0`, `eth1`,
   `wifi`, `link`) from the kernel's own LED driver, with a pretend MCU
