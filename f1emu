@@ -1104,18 +1104,54 @@ def cmd_copy(a):
     run(base + ["-r", *args], capture_output=False)
 
 
-def press(inst, keys, hold=0.08, gap=0.15):
+def input_devices(inst, words, timeout=30):
+    """Hand a command to the guest's own buttons and touchpad (sim/input): its exit code and what it said."""
+    done = inst.ssh("/run/f1emu/input " + " ".join(shlex.quote(str(word)) for word in words),
+                    root=True, timeout=timeout, check=False)
+    return done.returncode, (done.stdout or done.stderr).strip()
+
+
+def press(inst, keys, hold=0.08, gap=0.15, act="press"):
+    """Press the device's buttons, or with `act` "down" or "up" one half of a press. Returns the way the keys went.
+
+    Through the guest's input devices when flipctl reads them: kernel, evdev,
+    flipctl, as from a finger on the device. Without them (no simulator
+    loaded, a real device) through flipctl's web page, as a viewer's click.
+    Never both: flipctl would act on each.
+    """
+    if keys and not isinstance(inst, Device):
+        code, said = input_devices(inst, [act, *keys, f"hold={hold}", f"gap={gap}"], 30 + len(keys) * (hold + gap))
+        if code == 0:
+            return "input device"
+        if code == 1:
+            raise Fail(said)
     for key in keys:
-        http(inst.url("input"), {"key": key, "down": True})
-        time.sleep(hold)
-        http(inst.url("input"), {"key": key, "down": False})
-        time.sleep(gap)
+        if act != "up":
+            http(inst.url("input"), {"key": key, "down": True})
+            time.sleep(hold if act == "press" else 0)
+        if act != "down":
+            http(inst.url("input"), {"key": key, "down": False})
+            time.sleep(gap if act == "press" else 0)
+    return "remote view"
 
 
 def cmd_press(a):
     inst = subject(a)
     inst.require_running()
-    press(inst, a.keys, a.hold, a.gap)
+    via = press(inst, a.keys, a.hold, a.gap, "down" if a.down else "up" if a.up else "press")
+    return {"keys": a.keys, "via": via}
+
+
+def cmd_touch(a):
+    """One gesture on the touchpad, or who reads the input devices."""
+    inst = Instance(a.name)
+    inst.require_running()
+    words = [a.gesture, *a.values] + ([f"seconds={a.seconds}"] if a.seconds is not None else [])
+    code, said = input_devices(inst, words, 40 + (a.seconds or 0))
+    if code:
+        raise Fail(said or "the guest did not answer over SSH")
+    print(said)
+    return {"ok": True, "said": said}
 
 
 def read_panel(inst, wait=3.0, settle=0.25):
@@ -1652,9 +1688,10 @@ def sim_on(inst, kinds):
                *(SIM_DIR / f"{name}.sh" for name in ("wifi", "laptop", "usbpc", "battery", "cell")),
                f"{target}:/run/f1emu/"])
     run(scp + [*(SIM_DIR / name for name in ("mmcli", "qmicli", "nmcli")), f"{target}:/run/f1emu/shims/"])
-    run(scp + [SIM_DIR / "modemmanager", f"{target}:/run/f1emu/"])
+    run(scp + [SIM_DIR / "modemmanager", SIM_DIR / "input", f"{target}:/run/f1emu/"])
     steps, restart = [], False
-    loaded = inst.ssh("lsmod", root=True).stdout
+    loaded = inst.ssh("lsmod; [ -e /dev/uinput ] && ! /run/f1emu/input status >/dev/null 2>&1 && echo input-wanted; true",
+                      root=True).stdout
     if "wifi" in kinds and "mac80211_hwsim" not in loaded:
         steps.append("sh /run/f1emu/wifi.sh")
         restart = True
@@ -1696,6 +1733,15 @@ def sim_on(inst, kinds):
                      "{ [ ! -e /etc/udev/rules.d/99-network-leds.rules ] || [ ! -e /sys/class/leds/flipper-one:rgb:eth0 ] || "
                      "{ udevadm trigger --action=add --subsystem-match=net && udevadm settle; }; }")
         restart = True
+    if "input-wanted" in loaded:
+        # The buttons and the touchpad, made with uinput under the names the MCU's driver
+        # gives them (sim/input). Like the LEDs they are the board's, whichever simulators are
+        # asked for. udev has to hand them to the `input` group before flipctl starts: it opens
+        # the touchpad then and never again. A kernel without uinput goes without them, and
+        # `press` keeps to flipctl's web page.
+        steps.append("{ rm -f /run/f1emu/input.sock; (setsid systemd-cat -t f1emu-input /run/f1emu/input daemon &); "
+                     "for i in $(seq 20); do [ -S /run/f1emu/input.sock ] && break; sleep 0.25; done; udevadm settle; }")
+        restart = True
     if "laptop" in kinds:
         steps.append("{ ip netns list | grep -q '^laptop' || sh /run/f1emu/laptop.sh up; }")
     if restart:
@@ -1711,6 +1757,10 @@ def sim_on(inst, kinds):
             break
         except (OSError, urllib.error.URLError):
             time.sleep(0.5)
+    # Asking also puts into the journal who has the buttons: flipctl does not say when it finds them at start.
+    if "input-wanted" in loaded and inst.ssh("/run/f1emu/input status | grep -q 'Buttons: .* read by'",
+                                              root=True, check=False).returncode:
+        warn("flipctl did not take the simulated buttons; `press` goes through its web page instead")
     say(f"Simulated hardware on: {', '.join(kinds)}")
 
 
@@ -2783,8 +2833,19 @@ def main():
 
     s = add("press", cmd_press, "press device buttons: " + " ".join(KEYS), device=True)
     s.add_argument("keys", nargs="+", choices=KEYS, metavar="KEY")
-    s.add_argument("--hold", type=float, default=0.08, help="seconds each key is held (default: 0.08)")
+    s.add_argument("--hold", type=float, default=0.08, help="seconds each key is held (default: 0.08); "
+                   "a long press is e.g. --hold 1")
     s.add_argument("--gap", type=float, default=0.15, help="seconds between keys (default: 0.15)")
+    s.add_argument("--down", action="store_true", help="press and keep down (ptt while something else happens)")
+    s.add_argument("--up", action="store_true", help="release keys that --down left pressed")
+
+    s = add("touch", cmd_touch, "one gesture on the device's touchpad, with simulated hardware on. "
+            "The pad is 1024 wide (X, left to right) and 800 high (Y, top to bottom)")
+    s.add_argument("gesture", choices=("swipe", "tap", "move", "lift", "status"))
+    s.add_argument("values", nargs="*", help="swipe: up, down, left or right and how far (default: 400), or X1 Y1 X2 Y2; "
+                   "tap: X Y (default: the middle); move: X Y, puts the finger down or moves it there; "
+                   "lift: takes it off; status: the buttons and the touchpad, and who reads them")
+    s.add_argument("--seconds", type=float, help="how long a swipe takes (default: 0.3) or a tap stays down (default: 0.05)")
 
     s = add("screenshot", cmd_screenshot, "save the panel as a PNG", device=True)
     s.add_argument("path")
