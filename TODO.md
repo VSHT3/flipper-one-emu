@@ -8,7 +8,13 @@ What is left, most useful first within each section.
   tested with a test pattern only, never with the KDE session.
 - Minimal profile: put a text console on the video output, so there is
   something to see and type into.
-- Run on a laptop: a real terminal instead of one command at a time.
+- The terminal on a laptop: no mouse reporting to programs, lines are not
+  rewrapped on resize; not tried in a real browser by hand. The side
+  column scrolls sideways by a few pixels (the Emulator row's buttons).
+- A view without a password answers its own routes only when called by
+  address or as `localhost` (a website's own name pointed at this PC is
+  refused). Tried with curl, not with a real rebinding page.
+- USB-A (`sim usba`) is not in the page yet.
 - A shared view (`--listen 0.0.0.0`): the address printed is still
   `127.0.0.1`, not the PC's network address, and the connection is plain
   HTTP. `--open browser` and `--open app` with a password, a restart from

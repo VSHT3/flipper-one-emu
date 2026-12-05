@@ -246,7 +246,15 @@ minutes, once.
   outside. Not there: the port's I2C, UART, SPI and PWM, the two MCU pins,
   pull-ups. Tested on build 2511 only.
 - **Laptop on ETH1:** a second machine on a virtual cable. The Flipper shares
-  its connection with it, and `sim laptop run` runs commands on it.
+  its connection with it, and `sim laptop run` runs commands on it. **Open a
+  terminal** in the page docks a shell on a plugged-in laptop (ETH1 or
+  USB-C1) under the device: bash in the laptop's network namespace, as
+  root, with the Flipper's files. It is a small terminal written for this
+  page (colours, UTF-8, 2000 lines of scrollback; `vi`, `less`, `htop`,
+  `nmtui` and `nano` draw in it), resized with the window; Ctrl+Shift+C
+  copies, Ctrl+Shift+V pastes. Unplugging the laptop or stopping the
+  Flipper ends the shell and says so. Tried on build 2511 in headless Brave
+  only: no real keyboard, mouse selection, input method or other browser.
 - **Video output:** every instance has a screen, a keyboard and a pointer on
   its video port. `f1emu start --video`, `sim on video` or **Turn on** in the
   remote view loads the drivers for them. The picture is shown in the remote

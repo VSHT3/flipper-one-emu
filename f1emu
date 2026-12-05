@@ -2648,6 +2648,16 @@ def cmd_viewer(a):
                 if origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
                     self.send_error(403)
                     return
+                # A website can also point a name of its own at 127.0.0.1 and so pass
+                # the test above. Without a password only an address or `localhost`
+                # is taken as this page's name; these routes reach a root shell.
+                name = urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
+                if not auth and name != "localhost":
+                    try:
+                        ipaddress.ip_address(name)
+                    except ValueError:
+                        self.send_error(403)
+                        return
                 try:
                     self.own(path, body)
                 except Fail as e:
