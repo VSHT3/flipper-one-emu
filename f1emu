@@ -1522,7 +1522,7 @@ VIDEO_MODULES = ("virtio_dma_buf", "virtio-gpu", "virtio_input")
 # Not tied to one simulator's switch: this project's own module (sim/f1emu_sim.c, the
 # board's LED controller, GPIO port, M.2 radio switch and SIM selector), and the kernel's
 # loopback USB port, which is the cable between the Flipper's USB-C1 and the laptop of
-# `sim usb laptop`.
+# `sim usb laptop`, and the USB-A port with the device of `sim usba` in it.
 OWN_MODULES = ("f1emu_sim", "dummy_hcd")
 SIM_DEFAULT = ("wifi", "battery", "modem")
 USB_STATES = {
@@ -1533,6 +1533,14 @@ USB_STATES = {
     "device": ("off", "on", "discharging", -1200000),
     # A laptop both powers the Flipper, modestly, and is the computer on its USB link.
     "laptop": ("off", "on", "charging", 450000),
+}
+# What `sim usba` plugs into USB-A, and what to say of it once the Flipper has it as `node`.
+USBA = {
+    "none": "USB-A is empty",
+    "stick": "Flash drive in USB-A: {node}, FAT32, label F1EMU. The OS does not mount it by itself; "
+             "in the guest: `mount {node} /mnt`",
+    "serial": "Serial adapter in USB-A: {node}. Its output is wired to its input: what is written to it comes back",
+    "keyboard": "Keyboard in USB-A: {node}. `f1emu sim usba keyboard TEXT` types on it",
 }
 # What battery.sh writes on the guest's console before it turns an empty Flipper off,
 # and what `f1emu status` then says of the instance. The simulators do not outlive the
@@ -1561,6 +1569,7 @@ echo addressed=$(ip -4 -o addr show 2>/dev/null | awk '{print $2}' | tr '\n' ,)
 echo ssid=$(iw dev wlan0 link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p')
 echo lap_eth1=$(ip netns exec laptop ip -4 -o addr show eth0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p')
 echo lap_usb=$(ip netns exec usblaptop ip -4 -o addr show usb0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p')
+echo usba=$(cat /run/f1emu/usba 2>/dev/null)
 echo mcu=$(cat /sys/module/f1emu_sim/parameters/led_state 2>/dev/null)
 for l in eth0 eth1 wifi link; do d=/sys/class/leds/flipper-one:rgb:$l; echo led_$l=$(cat $d/brightness $d/multi_intensity 2>/dev/null); done
 echo bank=$(cd /sys/module/f1emu_sim/parameters 2>/dev/null && cat ext_dir ext_out ext_in 2>/dev/null)
@@ -1693,7 +1702,7 @@ def sim_on(inst, kinds):
              "mkdir -p /run/f1emu/bin /run/f1emu/modem /run/f1emu/shims", root=True)
     scp, target = inst.ssh_base("scp", root=True)
     run(scp + [*(modules / f"{m}.ko" for m in (*SIM_MODULES.values(), *OWN_MODULES)),
-               *(SIM_DIR / f"{name}.sh" for name in ("wifi", "laptop", "usbpc", "battery", "cell")),
+               *(SIM_DIR / f"{name}.sh" for name in ("wifi", "laptop", "usbpc", "usba", "battery", "cell")),
                f"{target}:/run/f1emu/"])
     run(scp + [*(SIM_DIR / name for name in ("mmcli", "qmicli", "nmcli")), f"{target}:/run/f1emu/shims/"])
     run(scp + [SIM_DIR / "modemmanager", SIM_DIR / "input", f"{target}:/run/f1emu/"])
@@ -1823,6 +1832,9 @@ def sim_state(inst):
         "ssid": raw["ssid"] or None,
         "networks": networks,
         "laptops": {"eth1": raw["lap_eth1"] or None, "usb": raw["lap_usb"] or None},
+        # What is in USB-A (a key of USBA; None is nothing) and the file in /dev the Flipper has it as.
+        "usba": (raw["usba"].split() or [None])[0],
+        "usba_node": (raw["usba"].split() or [None])[-1],
         # Watts out of the battery, and watts coming in through USB-C1: what goes
         # into the battery plus the same idle draw the device needs for itself.
         "charging": watts > 0,
@@ -2024,6 +2036,22 @@ def sim_pcap(inst, seconds, dest):
     run(scp + [f"{target}:/run/f1emu/air.pcap", dest])
 
 
+def usba_keys(text):
+    """The key presses that type `text` on a US keyboard, as sim/usba.sh takes them: MODIFIERS.KEY.
+
+    KEY is the key's number on the HID keyboard page, which starts with `a` at 4;
+    modifier 2 is the left Shift. `\\n` and `\\t` in the text are Enter and Tab.
+    """
+    plain = "abcdefghijklmnopqrstuvwxyz1234567890\n\x1b\b\t -=[]\\\0;'`,./"
+    shifted = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\0\0\0\0\0_+{}|\0:\"~<>?"
+    keys = []
+    for char in text.replace("\\n", "\n").replace("\\t", "\t"):
+        if char == "\0" or char not in plain + shifted:
+            raise Fail(f"{char!r} is not on the keyboard; it has the keys of a US one")
+        keys.append(f"0.{4 + plain.index(char)}" if char in plain else f"2.{4 + shifted.index(char)}")
+    return keys
+
+
 def cmd_sim(a):
     inst = Instance(a.name)
     inst.require_running()
@@ -2066,6 +2094,21 @@ def cmd_sim(a):
             raise Fail(done.stdout.strip()[-300:] or "the simulated battery is not loaded; run `f1emu sim on battery`")
         say({"none": "USB-C unplugged", "charger": "Charger plugged in", "device": "Flipper is powering a device",
              "laptop": "Laptop on USB-C: it powers the Flipper and is online through it"}[first])
+    elif a.action == "usba":
+        if first not in USBA:
+            raise Fail(f"say what is plugged into USB-A: {', '.join(USBA)}")
+        keys = usba_keys(" ".join(a.values[1:])) if first == "keyboard" else []
+        done = inst.ssh(f"[ -e /run/f1emu/usba.sh ] || exit 3; sh /run/f1emu/usba.sh {first} 2>&1 || exit 1; "
+                        + (f"timeout 20 sh /run/f1emu/usba.sh type {' '.join(keys)} 2>&1 || exit 4" if keys else ""),
+                        root=True, timeout=90, check=False)
+        if done.returncode == 3:
+            raise Fail("the simulators are not in the guest; run `f1emu sim on`")
+        if done.returncode == 4:
+            raise Fail("the Flipper did not take the keys: nothing there has the keyboard open; try again")
+        if done.returncode:
+            raise Fail(done.stdout.strip()[-300:] or "the guest did not answer; try again")
+        say(f"Typed {len(keys)} keys on the keyboard in USB-A" if keys
+            else USBA[first].format(node=(done.stdout.split() or ["?"])[-1]))
     elif a.action == "modem":
         sets = {}
         if a.signal is not None:
@@ -2165,6 +2208,7 @@ def cmd_sim(a):
         print(f"battery  {'on, %d%%, USB-C: %s, time x%d' % (state['level'], state['cable'], state['speed']) if 'battery' in on else 'off'}")
         print(f"modem    {'on, %s, %s, signal %d%%, %s SIM, radio %s, data %s' % (state['operator'], state['tech'], state['signal'], state['card'], 'on' if state['radio'] else 'off', 'up' if state['data'] else 'down') if 'modem' in on else 'off'}")
         print(f"laptop   {'plugged into ETH1, ' + (state['laptops']['eth1'] or 'no address yet') if 'laptop' in on else 'off'}")
+        print(f"usb-a    {state['usba'] + ', ' + state['usba_node'] if state['usba'] else 'empty'}")
         if state["leds"]:
             print("leds     " + ", ".join(f"{name} {'off' if not any(led['rgb']) else 'breathing' if led['moving'] else 'on'}"
                                           for name, led in state["leds"].items())
@@ -2175,7 +2219,7 @@ def cmd_sim(a):
 
 
 # What the page may ask `f1emu sim` for.
-VIEW_ACTIONS = ("on", "battery", "modem", "usb", "laptop", "wifi")
+VIEW_ACTIONS = ("on", "battery", "modem", "usb", "usba", "laptop", "wifi")
 # Asked for by the proxy when the view has a password. Nothing of the password is in it.
 LOGIN_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">@AGAIN@
@@ -2714,7 +2758,7 @@ def mcp_tools():
         "sim": ("Pretend hardware. action=status reports it; others set it, e.g. action=battery args=[\"20\"], "
                 "action=usb args=[\"charger\"], action=modem args=[\"--signal\",\"40\"], action=laptop args=[\"on\"], "
                 "action=gpio args=[\"GPIO_A3\",\"1\"] (no args: the GPIO port's lines and levels).",
-                name | {"action": {"type": "string", "enum": ["on", "battery", "usb", "modem", "laptop", "gpio", "status"]},
+                name | {"action": {"type": "string", "enum": ["on", "battery", "usb", "usba", "modem", "laptop", "gpio", "status"]},
                         "args": {"type": "array", "items": {"type": "string"}}}, ["action"],
                 lambda p: ["sim", *n(p), p["action"], *map(str, p.get("args", []))]),
         "shell": ("Run a shell command inside the guest and return what it printed.",
@@ -2891,11 +2935,12 @@ def main():
 
     add("umount", cmd_umount, "release the shared folders of an instance")
 
-    s = add("sim", cmd_sim, "pretend hardware: Wi-Fi networks, battery, USB-C cable, 5G modem, a laptop on ETH1, "
-            "the GPIO port, captures")
-    s.add_argument("action", choices=("on", "battery", "usb", "modem", "laptop", "wifi", "gpio", "pcap", "status"))
+    s = add("sim", cmd_sim, "pretend hardware: Wi-Fi networks, battery, USB-C cable, a device in USB-A, 5G modem, "
+            "a laptop on ETH1, the GPIO port, captures")
+    s.add_argument("action", choices=("on", "battery", "usb", "usba", "modem", "laptop", "wifi", "gpio", "pcap", "status"))
     s.add_argument("values", nargs="*", help="on: wifi battery modem laptop video (default: the first three); "
-                   "battery: level 0-100; usb: none, charger, device or laptop; laptop: on, off or run COMMAND; "
+                   "battery: level 0-100; usb: none, charger, device or laptop; "
+                   "usba: none, stick, serial or keyboard [TEXT to type]; laptop: on, off or run COMMAND; "
                    "wifi: nothing (the networks in range), join NAME [PASSWORD] or leave; "
                    "gpio: nothing to list the port's lines, or LINE 0|1 to put a level on one; pcap: file to save")
     s.add_argument("--charging", action="store_true", help="battery: a charger in USB-C1, as `sim usb charger`")

@@ -42,11 +42,15 @@ S
     nft add table ip f1emu
     nft 'add chain ip f1emu post { type nat hook postrouting priority 100 ; }'
     nft add rule ip f1emu post ip saddr 10.0.0.0/24 oifname != "flipusb0" masquerade
-    if [ -e $PORT ]; then
+    # Two pairs of ports from the start, the module cannot be loaded again
+    # with more: the second is the USB-A port (usba.sh), which may also have
+    # been the one to load it.
+    [ -e $PORT ] || insmod $D/dummy_hcd.ko num=2
+    if [ -n "$(cat $PORT/function 2>/dev/null)" ]; then
       echo connect > $PORT/soft_connect
     else
-      insmod $D/dummy_hcd.ko
       # The OS gave up on its gadget at boot, for want of a port to put it on.
+      # It takes the first port there is, which is this one.
       systemctl restart "$(systemctl list-unit-files 'usb-*gadget.service' --state=enabled --no-legend | cut -d' ' -f1 | head -1)"
     fi
     i=0
