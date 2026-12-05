@@ -468,9 +468,12 @@ class Controller:
             return
         who = b"\x01" + bdaddr(device["address"])
         if not self.scan_policy & 1 or who in self.accept:
-            # LE Advertising Report, one device in each: connectable advertising, and the
-            # scan response an active scan gets for asking.
-            for kind, data in ((0x00, device["adv"]), (0x04, device["rsp"]))[:1 + (self.scan_type & 1)]:
+            # LE Advertising Report, one device in each: the advertisement, and the scan
+            # response an active scan gets for asking. Scannable and not connectable
+            # (ADV_SCAN_IND), so that the OS knows not to try. As connectable ones that
+            # never answer they had bluetoothd, which keeps a device somebody once tried
+            # as one to connect to when it is heard, stop every search for an attempt.
+            for kind, data in ((0x02, device["adv"]), (0x04, device["rsp"]))[:1 + (self.scan_type & 1)]:
                 rssi = struct.pack("b", device["rssi"] + random.randint(-3, 3))
                 self.event(0x3E, bytes((0x02, 1, kind)) + who + bytes((len(data),)) + data + rssi)
         if not once:
