@@ -963,7 +963,7 @@ def cmd_start(a):
     auth, password, password_from = start_auth(inst, listen, a.password, conf, a.same_password)
     inst.save(auth=auth)
     say(("Resuming" if resume else "Starting") + f" Flipper OS build {meta['name']}, profile {entry['profile']}, kernel {entry['version']}")
-    if entry["profile"] != "Minimal" and not a.video:
+    if entry["profile"] in ("Desktop", "TV-Media-Box") and not a.video:
         warn("this profile's desktop is on the video output; turn it on with --video or in the remote view")
     inst.ssh_hangup()
     while True:
