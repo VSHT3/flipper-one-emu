@@ -39,6 +39,7 @@ import termios
 import threading
 import time
 import tomllib
+import tty
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,6 +48,10 @@ from pathlib import Path
 
 VERSION = "0.2.0"
 IMAGE_BASE = "https://dl-linux-images.flipp.dev/full-img/"
+# Where Flipper publishes the boot menu's initramfs; the OS image does not have it.
+BOOT_MENU_BASE = "https://dl-linux-images.flipp.dev/boot-menu/"
+# The Flipper One's device tree in the OS image, for the boot menu to compare profiles with.
+BOARD_TREE = "rk3576-flipper-one-rev-f0b1c2.dtb"
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "flipper-one-emu"
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "flipper-one-emu/config.toml"
 BUILDS = DATA / "builds"
@@ -374,6 +379,68 @@ def boot_files(meta, entry):
     return out
 
 
+def cpio(files):
+    """An initramfs archive ("newc" cpio) of {path: (mode, bytes)}."""
+    out = bytearray()
+    for name, (mode, data) in [*files.items(), ("TRAILER!!!", (0, b""))]:
+        name = name.encode() + b"\0"
+        # inode, mode, uid, gid, links, mtime, size, four device numbers, name length, checksum
+        fields = (0, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name), 0)
+        out += ("070701" + "".join(f"{field:08X}" for field in fields)).encode() + name
+        out += bytes(-len(out) % 4) + data
+        out += bytes(-len(out) % 4)
+    return bytes(out)
+
+
+def boot_menu_image(meta):
+    """The boot menu's initramfs for a build, downloaded on first use.
+
+    On the device the boot menu is what the boot loader starts: an initramfs
+    of its own, packed with a kernel into an image in the boot area of the
+    storage. The OS image has none of it. Flipper's build server publishes
+    the initramfs by itself, one per pair of revisions of flipctl (the menu
+    program) and of the profile tools; the build's manifest names both.
+    """
+    out = Path(meta["dir"]) / "boot-menu.cpio.zst"
+    if out.exists():
+        return out
+    stamps = {s.get("codebase"): s.get("revision") for s in build_manifest(meta["name"]).get("sourcestamps", [])}
+    try:
+        made = json.loads(http(BOOT_MENU_BASE + "manifest.json", timeout=30))["directories"]
+    except urllib.error.URLError as e:
+        raise Fail(f"the boot menu could not be looked up at {BOOT_MENU_BASE} ({e}); it is downloaded once per build") from e
+    ours = [d for d in made if d["name"].endswith(f"__menu={stamps.get('flipctl')}__btrfs={stamps.get('btrfs-tools')}/")]
+    if not ours:
+        warn(f"no boot menu is published for the sources of build {meta['name']}; taking the newest one")
+    name = max(ours or made, key=lambda d: d["mtime"])["name"]
+    file = next(f for f in json.loads(http(BOOT_MENU_BASE + name + "manifest.json", timeout=30))["files"]
+                if f["path"] == "rootfs.cpio.zst")
+    say(f"Downloading the boot menu of build {meta['name']} ({file['size'] / 1e6:.0f} MB)")
+    download(BOOT_MENU_BASE + name + file["path"], out, file["size"], file["sha256"])
+    return out
+
+
+def boot_menu_initrd(inst, meta, entry):
+    """Flipper's boot menu with what it needs in QEMU, as the initramfs of one start; see sim/boot-menu.sh.
+
+    The kernel unpacks one archive after the other, so the menu's own stays as
+    it was published and ours follows it: the drivers for QEMU's disk and
+    console, the Flipper One's device tree, and the script that puts them to use.
+    """
+    drivers = [f"/usr/lib/modules/{entry['version']}/kernel/drivers/{path}.ko"
+               for path in ("virtio/virtio_mmio", "block/virtio_blk", "char/virtio_console")]
+    tree = f"/usr/lib/linux-image-{entry['version']}/rockchip/{BOARD_TREE}"
+    with tempfile.TemporaryDirectory(dir=meta["dir"]) as tmp:
+        *found, board = read_from_image(meta, entry["profile"], [*drivers, tree], tmp)
+        ours = {"lib/f1emu": (0o40755, b""), "lib/f1emu/fdt": (0o100644, board.read_bytes()),
+                **{f"lib/f1emu/{driver.name}": (0o100644, driver.read_bytes()) for driver in found},
+                "etc/init.d/S05f1emu": (0o100755, (SIM_DIR / "boot-menu.sh").read_bytes())}
+    menu = boot_menu_image(meta).read_bytes()
+    out = inst.dir / "boot-menu.initrd"
+    out.write_bytes(menu + bytes(-len(menu) % 4) + cpio(ours))
+    return out
+
+
 # ---------- instances ----------
 
 class Instance:
@@ -654,8 +721,17 @@ def qemu_command(inst, meta, entry, boot, opts):
         machine = ["-M", "virt,acpi=off", "-accel", "tcg,thread=multi", "-cpu", cpu]
     # The Flipper kernel is device-tree only: with ACPI tables present it finds no
     # timer and panics, hence acpi=off. hvc0 is listed last so systemd logs there.
-    append = (f"root=UUID={meta['fsid']} rootflags=subvol=@{entry['profile']} rw rootwait "
-              f"console=tty0 console=hvc0 {quirks}{credentials(ssh_public_key())} {opts['append']}").strip()
+    start, initrd, console = (f"root=UUID={meta['fsid']} rootflags=subvol=@{entry['profile']} rw rootwait console=tty0",
+                              boot / "initrd", f"file,id=con0,path={inst.console}")
+    if opts["boot_menu"]:
+        # The boot menu's own initramfs instead of a profile's (`boot_menu_initrd()`):
+        # it finds the profiles on the disk and hands over to the one chosen, on this
+        # kernel and this command line. ttyFIQ0 is the debug UART it draws on, another
+        # name of hvc0 there; the console is a socket so that keys reach it
+        # (`MenuTerminal`), and is still written to console.log.
+        start, initrd, console = ("console=tty0 console=ttyFIQ0", inst.dir / "boot-menu.initrd",
+                                  f"socket,id=con0,path={inst.dir / 'console.sock'},server=on,wait=off,logfile={inst.console}")
+    append = f"{start} console=hvc0 {quirks}{credentials(ssh_public_key())} {opts['append']}".strip()
     forwards = [f"hostfwd=tcp:127.0.0.1:{opts['guest_port']}-:8899", f"hostfwd=tcp:127.0.0.1:{opts['ssh_port']}-:22"]
     for spec in opts["forward"]:
         m = re.fullmatch(r"(\d+):(\d+)(/udp)?", spec)
@@ -668,13 +744,13 @@ def qemu_command(inst, meta, entry, boot, opts):
            # Modern virtio: the display and input devices do not exist in the legacy flavour.
            "-global", "virtio-mmio.force-legacy=false",
            *firmware_args(), "-device", "ramfb",
-           "-kernel", str(boot / "Image"), "-initrd", str(boot / "initrd"), "-append", append,
+           "-kernel", str(boot / "Image"), "-initrd", str(initrd), "-append", append,
            "-drive", f"if=none,file={inst.disk},format=qcow2,id=hd0,discard=unmap",
            "-device", "virtio-blk-device,drive=hd0",
            "-netdev", net, "-device", "virtio-net-device,netdev=net0",
            "-device", "virtio-rng-device",
            "-device", "virtio-serial-device",
-           "-chardev", f"file,id=con0,path={inst.console}", "-device", "virtconsole,chardev=con0",
+           "-chardev", console, "-device", "virtconsole,chardev=con0",
            "-qmp", f"unix:{inst.qmp_sock},server=on,wait=off",
            "-pidfile", str(inst.pid_file)]
     if opts["ephemeral"]:
@@ -698,23 +774,127 @@ def qemu_command(inst, meta, entry, boot, opts):
     return cmd
 
 
-def wait_ready(inst, proc, timeout):
+class MenuTerminal(threading.Thread):
+    """The boot menu's screen and keys, on the terminal `f1emu start --boot-menu` was run in.
+
+    The menu draws on the Flipper's panel and reads its buttons, neither of
+    which QEMU has, and it has no remote view. It draws the same menu in
+    characters on the debug UART, for whoever watches a boot with a probe. The
+    guest's console stands in for that UART, and its far end is passed on here
+    to the terminal, key for key, until the OS that was chosen answers.
+    Without a terminal nothing is passed on, and the menu starts the profile
+    marked for it after its countdown, as on a device nobody touches.
+
+    The kernel's log comes down the same line and would be written across the
+    menu. It is kept off the terminal (console.log has it) and read instead:
+    it says which profile the menu starts, and when a start was refused, which
+    the menu itself shows on the panel only.
+    """
+    LOG = re.compile(rb"(?<!\x1b)\[ *\d+\.\d{6}\] ([^\r\n]*)\r*\n")
+    # Such a line that has only begun, at the end of what has arrived.
+    BEGUN = re.compile(rb"(?<!\x1b)\[[ \d.]*(?:\] [^\r\n]*\r*)?$")
+    LEAVE = b"\x1d"     # Ctrl+]; every other key is the menu's, Ctrl+C included (its shell)
+    # What the menu's launcher writes too: the normal screen, the cursor, no mouse reports.
+    RESTORE = b"\x1b[?1049l\x1b[?25h\x1b[?1000l\x1b[?1006l"
+
+    def __init__(self, inst):
+        super().__init__(daemon=True)
+        self.path = str(inst.dir / "console.sock")
+        self.shown = sys.stdin.isatty() and sys.stdout.isatty()
+        self.booting = self.refused = None
+        self.left = False
+        self.over = threading.Event()
+
+    def run(self):
+        line = socket.socket(socket.AF_UNIX)
+        for _ in range(100):
+            try:
+                line.connect(self.path)
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            return
+        keys, screen = sys.stdin.fileno(), sys.stdout.fileno()
+        was = termios.tcgetattr(keys) if self.shown else None
+        held, full = b"", False
+        try:
+            if self.shown:
+                tty.setraw(keys)
+            while not self.over.is_set():
+                ready = select.select([line, keys] if self.shown else [line], [], [], 0.3)[0]
+                if keys in ready:
+                    typed = os.read(keys, 1024)
+                    if not typed or self.LEAVE in typed:
+                        self.left = True
+                        break
+                    line.sendall(typed)
+                new = line.recv(65536) if line in ready else b""
+                if line in ready and not new:
+                    break       # QEMU has gone
+                held += new
+                for said in self.LOG.findall(held):
+                    if refused := re.search(rb"boot menu +boot refused: (.*)", said):
+                        self.refused = refused.group(1).decode(errors="replace")
+                    elif booting := re.search(rb"boot menu +boot (@\S+)", said):
+                        self.booting = booting.group(1).decode(errors="replace")
+                held = self.LOG.sub(b"", held)
+                # After a pause, what looked like the beginning of a log line was none.
+                begun = self.BEGUN.search(held) if new else None
+                show, held = (held[:begun.start()], held[begun.start():]) if begun else (held, b"")
+                if self.shown and show:
+                    full = show.rfind(b"\x1b[?1049h") > show.rfind(b"\x1b[?1049l") if b"\x1b[?1049" in show else full
+                    os.write(screen, show)
+        except OSError:
+            pass
+        finally:
+            if was:
+                os.write(screen, (self.RESTORE if full else b"") + b"\r\n")
+                termios.tcsetattr(keys, termios.TCSADRAIN, was)
+            line.close()
+
+    def close(self):
+        self.over.set()
+        if self.is_alive():
+            self.join(5)
+
+    def check(self, proc):
+        """Stop the emulator when the menu can do no more: it does not draw its terminal again after a start."""
+        why = (f"the boot menu did not start {self.booting or 'that profile'}: {self.refused.removeprefix('Error: ')}. In the emulator it "
+               f"starts the profiles that boot with the board's plain device tree; one with a tree of its own, as "
+               f"No-Graphics has, starts with `f1emu start --profile NAME`" if self.refused
+               else "left the boot menu; the emulator was stopped" if self.left else None)
+        if why:
+            proc.terminate()
+            self.close()
+            raise Fail(why)
+
+
+def wait_ready(inst, proc, timeout, menu=None):
     started = time.monotonic()
     shown = 0
+    # Nothing of ours on a terminal the boot menu is drawn on.
+    quiet = bool(menu and menu.shown)
     while (elapsed := time.monotonic() - started) < timeout:
         if proc.poll() is not None:
             raise Fail(f"QEMU exited (code {proc.returncode}):\n{inst.qemu_log.read_text()[-1500:]}")
+        if menu:
+            menu.check(proc)
+            if quiet and not menu.booting:
+                started = time.monotonic()      # somebody is reading the menu: the OS is not late
         try:
             http(inst.url("apps.json"), timeout=3)
-            print()
+            if not quiet:
+                print()
             return elapsed
         except (OSError, urllib.error.URLError):
             pass
-        if elapsed - shown >= 1:
+        if elapsed - shown >= 1 and not quiet:
             shown = elapsed
             print(f"\r    waiting for Flipper OS ... {int(elapsed)}s", end="", flush=True)
         time.sleep(0.5)
-    print()
+    if not quiet:
+        print()
     raise Fail(f"Flipper OS did not answer within {timeout}s. It is still running; see `f1emu log` "
                f"and `f1emu screenshot --vt boot.png`, or stop it with `f1emu stop --force`.")
 
@@ -769,7 +949,9 @@ def public_args(args, password):
     kept, value_next = [], False
     for arg in args:
         name = arg.split("=")[0]
-        if value_next and arg == password or arg == "--same-password":
+        if len(name) > 3 and "--boot-menu".startswith(name):
+            pass    # the menu's choice is the instance's profile from then on; a restart boots that
+        elif value_next and arg == password or arg == "--same-password":
             value_next = False
         elif len(name) > 3 and "--password".startswith(name):   # argparse takes any unambiguous beginning
             kept.append("--password")
@@ -903,6 +1085,8 @@ def cmd_start(a):
             meta = have[-1]
         else:
             meta = fetch(a.build, a.variant)
+    if a.boot_menu and a.profile:
+        raise Fail("--boot-menu lets the device's boot menu choose the profile; leave out --profile")
     profile = a.profile or state.get("profile") or conf["profile"]
     entry = pick_entry(meta, profile, a.kernel)
     boot = boot_files(meta, entry)
@@ -937,6 +1121,7 @@ def cmd_start(a):
         "memory": a.memory or conf["memory"], "cpus": a.cpus or conf["cpus"],
         "append": a.append or "", "forward": a.forward, "network": not a.no_network,
         "ephemeral": a.ephemeral, "display": a.display, "qemu_arg": a.qemu_arg, "sd": sd, "nvme": nvme,
+        "boot_menu": a.boot_menu,
     }
     # A suspended state is the memory of one particular machine: it comes back
     # only into the same one, under the same QEMU. Anything asked for that would
@@ -946,7 +1131,8 @@ def cmd_start(a):
         other = [flag for flag, given in (("--memory", a.memory), ("--cpus", a.cpus), ("--append", a.append),
                                           ("--qemu-arg", a.qemu_arg), ("--kernel", a.kernel), ("--ephemeral", a.ephemeral),
                                           ("--no-network", a.no_network), ("--profile", profile != state["profile"]),
-                                          ("--sd", sd != was.get("sd")), ("--nvme", nvme != was.get("nvme"))) if given]
+                                          ("--sd", sd != was.get("sd")), ("--nvme", nvme != was.get("nvme")),
+                                          ("--boot-menu", a.boot_menu)) if given]
         if other or state["suspended"] != qemu_version():
             say("Not resuming the suspended state: " + (f"{', '.join(other)} asks for another machine" if other
                                                        else "QEMU has changed since") + "; starting afresh")
@@ -958,15 +1144,28 @@ def cmd_start(a):
               port=opts["port"], ssh_port=opts["ssh_port"], guest_port=opts["guest_port"], listen=listen,
               ephemeral=a.ephemeral, start_args=public_args(a.start_args, a.password), ended=None,
               machine={key: opts[key] for key in ("memory", "cpus", "append", "network", "qemu_arg", "sd", "nvme")})
+    if opts["boot_menu"]:
+        boot_menu_initrd(inst, meta, entry)
     cmd = qemu_command(inst, meta, entry, boot, opts)
     if a.print_command:
         print(" ".join(f"'{c}'" if " " in c else c for c in cmd))
         return
     auth, password, password_from = start_auth(inst, listen, a.password, conf, a.same_password)
     inst.save(auth=auth)
-    say(("Resuming" if resume else "Starting") + f" Flipper OS build {meta['name']}, profile {entry['profile']}, kernel {entry['version']}")
-    if entry["profile"] in ("Desktop", "TV-Media-Box") and not a.video:
-        warn("this profile's desktop is on the video output; turn it on with --video or in the remote view")
+    if opts["boot_menu"]:
+        say(f"Starting the boot menu of Flipper OS build {meta['name']} on kernel {entry['version']}")
+        menu = MenuTerminal(inst)
+        if menu.shown:
+            print("    Arrows and Enter choose a profile; z x c v b (or F1 to F5) are the five keys under the panel.\n"
+                  "    Any key stops the countdown to the profile marked *. Ctrl+] stops the emulator.")
+        else:
+            print("    No terminal to draw it on: it starts the profile marked for auto start after its countdown.")
+        sys.stdout.flush()
+    else:
+        say(("Resuming" if resume else "Starting") + f" Flipper OS build {meta['name']}, profile {entry['profile']}, kernel {entry['version']}")
+        menu = None
+        if entry["profile"] in ("Desktop", "TV-Media-Box") and not a.video:
+            warn("this profile's desktop is on the video output; turn it on with --video or in the remote view")
     inst.ssh_hangup()
     while True:
         for stale in (inst.console, inst.qmp_sock, inst.pid_file):
@@ -974,8 +1173,10 @@ def cmd_start(a):
         with open(inst.qemu_log, "w") as log:
             proc = subprocess.Popen(cmd + (["-loadvm", SUSPEND_TAG] if resume else []), stdin=subprocess.DEVNULL,
                                     stdout=log, stderr=log, start_new_session=True)
+        if menu:
+            menu.start()
         try:
-            took = wait_ready(inst, proc, 60 if resume else a.timeout or conf["boot_timeout"])
+            took = wait_ready(inst, proc, 60 if resume else a.timeout or conf["boot_timeout"], menu)
             break
         except KeyboardInterrupt:
             proc.terminate()
@@ -988,6 +1189,9 @@ def cmd_start(a):
             proc.wait()
             forget_suspend(inst)
             resume = False
+        finally:
+            if menu:
+                menu.close()
     if grown:
         inst.ssh("btrfs filesystem resize max /", root=True, check=False)
     if resume:
@@ -1000,6 +1204,21 @@ def cmd_start(a):
             pass
     say(f"Flipper OS is {'back' if resume else 'up'} after {took:.0f}s")
     notify(f"Flipper OS is {'back' if resume else 'up'} after {took:.0f}s")
+    if menu:
+        # Which profile that is: the menu's choice, or its owner's. It is the instance's
+        # from here on. The menu also took one try off the profile's boot entry, which
+        # the OS gives back only once no unit has failed; in QEMU one always has (the
+        # USB gadget, for want of a port), and three starts later the profile would
+        # count as bad. The OS answers, so the entry is blessed with the OS's own tool.
+        said = inst.ssh("findmnt -no FSROOT /; flipper-bless-boot >/dev/null 2>&1", root=True, timeout=60, check=False)
+        chosen = (said.stdout.split() or [""])[0].removeprefix("/@")
+        try:
+            entry = pick_entry(meta, chosen, a.kernel)
+            inst.save(profile=entry["profile"], kernel=entry["version"])
+            say(f"The boot menu started profile {entry['profile']}")
+        except Fail:
+            warn(f"the boot menu started '{chosen}', which the image of build {meta['name']} does not have; "
+                 f"a start without --boot-menu boots {entry['profile']}")
     if not resume:      # resumed, the stand-in is where it was
         try:
             profile_switch_on(inst, meta)
@@ -3311,6 +3530,8 @@ def main():
     s.add_argument("--variant", help=f"board image to use (default: {DEFAULTS['variant']})")
     s.add_argument("--profile", help="OS profile: Minimal, Desktop, Router, TV-Media-Box, No-Graphics")
     s.add_argument("--kernel", help="pick a kernel whose version contains this text")
+    s.add_argument("--boot-menu", action="store_true", help="start with the device's boot menu, drawn in this terminal, "
+                   "and boot the profile chosen there; it is the instance's profile from then on")
     s.add_argument("-m", "--memory", type=int, help=f"guest RAM in MB (default: {DEFAULTS['memory']})")
     s.add_argument("-c", "--cpus", type=int, help=f"guest CPUs (default: {DEFAULTS['cpus']})")
     s.add_argument("-p", "--port", type=int, help=f"host port of the remote view (default: {DEFAULTS['port']})")
