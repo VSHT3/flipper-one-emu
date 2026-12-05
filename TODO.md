@@ -8,7 +8,6 @@ What is left, most useful first within each section.
   tested with a test pattern only, never with the KDE session.
 - Minimal profile: put a text console on the video output, so there is
   something to see and type into.
-- Wi-Fi panel: join a network from the page, and show each network's strength.
 - Run on a laptop: a real terminal instead of one command at a time.
 - A password for the page when it is shared with `--listen 0.0.0.0`.
 - The power meter follows Flipper's emulator of it. Check against the
@@ -18,8 +17,13 @@ What is left, most useful first within each section.
 - Portrait apps (a `rotate` line in the app's manifest, flipctl-slint #9):
   none is shipped yet. The panel's picture stays 256x144, so the page would
   show one sideways, as the device's own page does; turn the photo instead.
-- The modem's radio switch and SIM card in the page's column; they are on
-  the device's own page and in `sim modem` only.
+- The GPIO port's lines in the page; `sim gpio` is command line only. The
+  Power and Wattmeter LED brightness are kept by the pretend MCU, but the
+  page's power meter ignores them.
+- `refresh()` in `view.js` swallows every exception from `show()`: a bug
+  there shows only as an empty section. Say it in the page's message line.
+- Just after a resume the page showed NO SIGNAL once and then reconnected
+  by itself. Not looked into.
 - Device colour themes in the page. Open question: which colours, and of
   what, the page or the device in the photo.
 
@@ -29,10 +33,22 @@ What is left, most useful first within each section.
   `cortex-a72` instead of `max`. Which feature of `max` stops this kernel was
   not isolated, and QEMU 9 and 10 were never tried; they get `cortex-a72`
   too, which boots about ten seconds slower than `max` does on QEMU 11.
-- The `simulators` CI job (builds the modules inside the runner's emulated
-  guest) ran once, on 4 December 2026, and passed: 17 minutes for the build
-  on QEMU 8.2. It only loads the simulators and reads `sim status`; it does
-  not look at the device's screens.
+- Speed. Measured on the development PC, build 2511: boot 18 s (16 s of it
+  inside the guest, of which `ldconfig`, `sshd-keygen` and `smbd` are about
+  2 s each and run on every boot of an `--ephemeral` instance, each being a
+  first boot); resume from suspend 2.5 s; a command over the shared SSH
+  connection 0.1 s. Not tried: QEMU's translation cache size, fewer cores,
+  pinning to the fast cores, and masking boot units from the kernel command
+  line. An x86 build of the OS for a fast mode was considered and not begun:
+  it would no longer be Flipper's image.
+- The modules workflow publishes the simulators for the newest official
+  build's kernel only. Older builds, 2511 included once a newer kernel is
+  out, compile them locally. It only loads the simulators and reads `sim
+  status`; it does not look at the device's screens.
+- Older builds (2494, 2495): the simulators were not rebuilt for their
+  kernels after the LED, GPIO and NetworkManager changes, and none was
+  booted since. Check the lamps under the OS's `99-network-leds.rules` and
+  the modem's fixed address there.
 - Never run: `--display gtk`, `--open app`. Both open a window.
 - The microphone: the guest records from the PC's source, but the only
   source at hand was a silent one. Nobody has heard it work.
@@ -43,16 +59,11 @@ What is left, most useful first within each section.
 
 ## Simulated hardware
 
-- Modem: NetworkManager lists the pretend modem as a disconnected device.
-  The data link is `sim/cell.sh`'s doing, not a connection NetworkManager
-  made, so the OS's own cellular profiles play no part. (Airplane Mode does
-  work: NetworkManager blocks the M.2 switch and the modem goes off.)
-- GPIO port: nothing of it is here. `gpio-sim` cannot be loaded into
-  Flipper's kernel (it needs the interrupt simulator, built in or not at
-  all), but a plain chip from `f1emu_sim` works, as the SIM selector shows.
-  Give that module the header's lines, with a way to set and read them from
-  the PC. Not looked at: what the OS's `ext-gpio` group and aggregator
-  expect, and the port's I2C, UART and PWM.
+- Modem: IPv4 only. The OS's own cellular profile has to be brought up by
+  hand; the profile that connects by itself is this project's, for the test
+  SIM. No PIN or unlock, no roaming, one bearer.
+- GPIO port: the twelve CPU pins are there (`sim gpio`). Missing: the port's
+  I2C, UART, SPI and PWM, the MCU pins M40 and M41, pull-ups.
 - Real USB devices from the PC (a Wi-Fi stick, a serial adapter) over
   USB/IP. The guest's side is there (`vhci-hcd` loads, the image has the
   `usbip` tools since build 2511 at the latest); the PC's side needs root

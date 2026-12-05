@@ -31,9 +31,18 @@ Ubuntu 24.04. Fedora is untested. `f1emu doctor` reports what is missing.
 
 ```
 f1emu start                  # first run downloads the newest build (2 GB)
-f1emu stop
+f1emu suspend                # stop, keeping where it was: the next start takes seconds
+f1emu stop                   # shut the OS down
 f1emu status
 ```
+
+On a PC with an x86 processor the Flipper's ARM processor is emulated in
+software, so the OS takes 20 to 90 seconds to boot. `f1emu suspend` (or
+**Suspend** in the page) saves disk and memory instead of shutting down, and
+the next `f1emu start` reads them back: about two seconds here, with
+everything as it was, simulators and Wi-Fi connection included. A start that
+asks for another machine (`-m`, `-c`, `--profile`, a new QEMU) boots afresh
+instead. Not for `--ephemeral` instances, which keep nothing.
 
 The remote view is at `http://127.0.0.1:8899/`. Click the buttons on the
 picture or use the keyboard: arrows, Enter, Backspace, Tab, `z x c v b`, `a`.
@@ -51,7 +60,7 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 | Command | What it does |
 |---|---|
 | `start` | Boot. Options: `--build`, `--variant`, `--profile`, `--kernel`, `-m`, `-c`, `-p`, `--ssh-port`, `--listen`, `--forward`, `--no-network`, `--no-audio`, `--mic`, `--sim`, `--video`, `--disk-size`, `--ephemeral`, `--open browser\|app\|none`, `--display gtk`, `--append`, `--qemu-arg`, `-n NAME` |
-| `stop [--force] [--all]` | Clean shutdown, or kill |
+| `stop [--force] [--all]`, `suspend` | Clean shutdown, or kill; `suspend` (`stop --suspend`) keeps the running state for the next start |
 | `restart [--reset]` | Stop and start again with the options of the last start; `--reset` erases the disk in between |
 | `ssh [--root] [-- CMD]` | Shell in the guest (`user` has passwordless sudo) |
 | `push` / `pull` | Copy files in and out (`push` defaults to `~/Files/`) |
@@ -61,7 +70,9 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 | `apps add FILE` | Copy your own `.fap.AppImage` or `.fap.py` into the device's app list |
 | `sim on [wifi battery modem laptop video]` | Load pretend hardware (see below); `sim status` shows it |
 | `sim battery [LEVEL] [--speed N]`, `sim usb none\|charger\|device\|laptop` | Set the battery, how fast it empties and fills, and what is plugged into USB-C1 |
-| `sim modem --signal N --operator NAME --tech lte\|5gnr` | Set what the 5G modem screen reports |
+| `sim modem --signal N --operator NAME --tech lte\|5gnr --radio on\|off --card physical\|esim` | Set what the 5G modem reports, its radio switch and which SIM it is on |
+| `sim wifi`, `sim wifi join NAME [PASSWORD]`, `sim wifi leave` | The networks the Flipper hears; join or leave one as its own Wi-Fi page would |
+| `sim gpio [LINE 0\|1]` | List the GPIO port's lines, or put a level on one from outside |
 | `sim laptop on\|off\|run CMD` | A pretend laptop on ETH1 that gets its internet from the Flipper |
 | `sim pcap FILE [--seconds N]` | Capture the simulated Wi-Fi air, WPA2 handshakes included |
 | `press KEY...` | Press device buttons |
@@ -132,15 +143,23 @@ when creating the instance.
 ## Simulated hardware
 
 `f1emu start --sim all`, or **Simulated hardware: turn on** in the remote
-view. The first use compiles a few kernel modules for the image's kernel,
-inside a throwaway instance; that takes a few minutes and is cached.
+view. The simulators are a few kernel modules for the image's kernel. This
+project's CI builds them for the newest official build and `f1emu` downloads
+that set (under 1 MB). For a kernel or a source revision nobody has built
+yet it compiles them itself inside a throwaway instance, which takes a few
+minutes, once.
 
 - **Wi-Fi:** a virtual Wi-Fi card (`mac80211_hwsim`) and three access points
   around it: `Flipper Lab` (WPA2, password `flipperone`, strong), `Coffee
   Shop Free WiFi` (open, medium) and `HomeNet` (WPA2, weak). Scanning and
   connecting work as on a real card, from the device's own menu too. A
   pretend phone rejoins `Flipper Lab` every 40 seconds, so a capture always
-  has a handshake in it.
+  has a handshake in it. `f1emu sim wifi` lists the networks the Flipper
+  hears with signal, security and password; `sim wifi join 'Flipper Lab'
+  flipperone` joins one through NetworkManager the way the device's own
+  Wi-Fi page does (a wrong password is reported and leaves no profile
+  behind), and `sim wifi leave` disconnects. The page shows each network's
+  strength and has a Join or Leave button for it.
 - **Battery and USB-C1:** a fake battery (`test_power`). It empties and fills
   with the power flow, as the 24 Wh pack would; `--speed 60` makes that sixty
   times faster, `--speed 0` keeps the level where it is set. The level, a
@@ -156,18 +175,34 @@ inside a throwaway instance; that takes a few minutes and is cached.
   kernel, so while it is plugged in the Flipper lists its own gadget as a
   device (`lsusb`, USB Analyzer) and has the laptop's end of the serial
   console as `/dev/ttyACM0`.
-- **5G modem:** a pretend ModemManager (`sim/modemmanager`) that takes the
-  real one's place on the bus and answers the Flipper's 5G Modem pages with
-  made-up readings, per-antenna ones included, and a pretend operator on the
-  far end of `wwan0`: data sent through it reaches the internet (by way of
-  the Flipper's own Ethernet), and the route is the last choice, as a
-  modem's is. The page's radio switch and SIM selector work: a small kernel
-  module (`sim/f1emu_sim.c`) is the M.2 slot's rfkill and the selector's
-  GPIO, and the modem restarts when the card changes. `sim modem --radio
-  off` and `--card esim` do the same from the PC. Builds from before
-  December 2026 read the modem by running `mmcli`, `qmicli` and `nmcli`
-  instead; those get stand-ins for the three, show `lte` on the RSRP line
-  instead of a number, and have neither switch.
+- **5G modem:** a pretend ModemManager (`sim/modemmanager`) takes the real
+  one's place on the bus and answers the Flipper's 5G Modem pages with
+  made-up readings, per-antenna ones included. NetworkManager makes the data
+  connection as on the device: it enables the modem, connects it with a gsm
+  profile (`cellular-test-network`, added in memory for the test SIM; the
+  OS's own `cellular-vodafone-uk` works too with `nmcli connection up`) and
+  puts the address, a last-choice default route and the DNS on `wwan0`.
+  `sim/cell.sh` is only the operator at the far end; data really flows, by
+  way of the Flipper's Ethernet. The radio switch and the SIM selector work,
+  on the device's page, in the emulator's column and as `sim modem --radio
+  off` and `--card esim`: a kernel module of this project
+  (`sim/f1emu_sim.c`) is the M.2 slot's rfkill and the selector's GPIO, and
+  the modem restarts when the card changes. Radio off, Airplane Mode or
+  `nmcli connection down` take the address away; it is back in 3 to 13 s.
+  IPv4 only. Builds from before December 2026 read the modem by running
+  `mmcli`, `qmicli` and `nmcli` instead; those get stand-ins for the three
+  and a fixed address, show `lte` on the RSRP line instead of a number, and
+  have neither switch. That path was not booted again after these changes.
+- **Network LEDs and GPIO port:** with any simulator on, the guest has the
+  device's four RGB LEDs (`/sys/class/leds/flipper-one:rgb:eth0`, `eth1`,
+  `wifi`, `link`) from the kernel's own LED driver, with a pretend MCU
+  behind it (`sim/f1emu_sim.c`). flipctl drives them as on the device. The
+  GPIO port's twelve CPU pins are `/dev/ext_gpio`, made by the OS's own
+  `ext-gpio.sh`, with the names `GPIO_A2` … `GPIO_B5`: `gpioget`, `gpioset`
+  and `gpiomon` work as `user`. `f1emu sim gpio` lists the lines with what
+  the guest drives, and `sim gpio GPIO_A3 1` puts a level on a pin from
+  outside. Not there: the port's I2C, UART, SPI and PWM, the two MCU pins,
+  pull-ups. Tested on build 2511 only.
 - **Laptop on ETH1:** a second machine on a virtual cable. The Flipper shares
   its connection with it, and `sim laptop run` runs commands on it.
 - **Video output:** every instance has a screen, a keyboard and a pointer on
@@ -181,10 +216,10 @@ In the remote view the cables are shown at the device's real ports. ETH1
 plugs in with a click, USB-C1 asks what to plug in. The lights follow the
 simulated state:
 
-- ETH0, ETH1 and WI-FI light while their port has a link, in the colours
-  flipctl gives them, breathe until the port has an address and fade in and
-  out, with flipctl's default timings. LINK is held dark by the OS, so it
-  stays dark.
+- ETH0, ETH1, WI-FI and LINK show what flipctl wrote to the device's LEDs:
+  colour, on or off, breathing while a port has a link but no address, and
+  the Link brightness of Settings → LED Brightness. On builds whose
+  simulators have no LEDs the page works them out from the ports instead.
 - The power meter follows Flipper's own
   [power meter emulator](https://dev.repetren.com/power_meter_demo/), the
   reference for the firmware
@@ -200,8 +235,10 @@ reaching the guest's input devices. Not tested: the video output with the
 Desktop profile's session, and more than one browser. On build 2511 the
 simulators were checked on the device's own screens (Network menu, the 5G
 Modem pages with radio switch, SIM switch and antennas, status bar, USB
-Analyzer, USB Keyboard) and with `sim status`; in the page only that the
-layer loads and the lamps follow the state, not each control again.
+Analyzer, USB Keyboard) and with `sim status`. In the page on 2511, in
+headless Brave: the Wi-Fi Join and Leave buttons, the modem's Radio switch
+and SIM card choice, and the lamps. Suspend was used from the command line;
+the page's Suspend button sends the same command and was not clicked.
 
 LoRa and the other radios are not simulated: nothing in the OS shows them.
 The Wi-Fi Scanner and Radio Detector apps find no Wi-Fi here: they look for
@@ -234,8 +271,12 @@ the device's own Wi-Fi chip at its USB port, not for any Wi-Fi card.
   with a silent one only.
 - Without `sim`, there is no Wi-Fi, modem or battery. The USB host ports are
   never there: the kernel has no driver for any USB controller QEMU can
-  emulate. USB-C1 exists only as the loopback port of `sim usb laptop`. The
-  GPIO port is not simulated. Ethernet works through NAT.
+  emulate. USB-C1 exists only as the loopback port of `sim usb laptop`.
+  Ethernet works through NAT.
+- Suspend keeps a copy of the guest's memory in the instance's disk file,
+  which grows by about a gigabyte the first time and keeps that size. Saving
+  a state right after a live `snapshot load` took 17 s here instead of one;
+  why was not found.
 - The Router profile boots and answers, and with `sim laptop on` the laptop
   sits behind its LAN bridge and is online through it. Its access points
   fail at boot without a Wi-Fi card; with the simulated one they were not

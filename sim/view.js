@@ -379,7 +379,8 @@
               ...[1, 2, 3, 4].map(i => el('i', { className: i <= lit ? 'lit' : '', style: `height: ${i * 25}%` })));
   };
   const seconds = el('input', { type: 'number', min: 1, max: 120, value: 15, ariaLabel: 'Seconds to record' });
-  const record = button('Download .pcap', () => {
+  // Short: with a scrollbar in the column a longer label pushes the row past its edge.
+  const record = button('Get .pcap', () => {
     const n = Math.min(120, Math.max(1, Number(seconds.value) || 15));
     job(`Recording the air for ${n} s.`, () => save(`f1emu/pcap?seconds=${n}`, `flipper-air-${stamp()}.pcap`));
   });

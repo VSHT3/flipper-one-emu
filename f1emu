@@ -1746,7 +1746,12 @@ exit 1
 
 def wifi_join(inst, ssid, password):
     """Have the Flipper join a Wi-Fi network; an empty password is for an open one."""
-    done = inst.ssh(f"set -- {shlex.quote(ssid)} {shlex.quote(password)}\n{WIFI_JOIN}", root=True, timeout=90, check=False)
+    for attempt in range(4):
+        done = inst.ssh(f"set -- {shlex.quote(ssid)} {shlex.quote(password)}\n{WIFI_JOIN}", root=True, timeout=90, check=False)
+        if attempt == 3 or "No network with SSID" not in done.stdout + done.stderr:
+            break
+        # Just after the card appeared its first scan is still under way and it has heard nothing yet.
+        inst.ssh("/usr/bin/nmcli device wifi rescan 2>/dev/null; sleep 3", root=True, check=False)
     if done.returncode == 3:
         raise Fail("the simulated Wi-Fi is not loaded; run `f1emu sim on wifi`")
     if done.returncode:
