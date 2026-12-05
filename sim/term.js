@@ -12,23 +12,29 @@
 
 const LINE = 17;      // px, the height of a row
 const KEEP = 2000;    // lines of the past to scroll back to
-const FG = '#C9CED6', BG = '#0E1014';
+// Colours are red, green and blue from 0 to 255.
+const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+const FG = rgb('#C9CED6'), BG = rgb('#0E1014'), PALE = rgb('#8A9099');
 const COLORS = ['#2A2F37', '#FF6B5E', '#58E06F', '#FFE14F', '#4C8DFF', '#D58CFF', '#4DE0E0', '#C9CED6',
-                '#8A9099', '#FF948A', '#8CF5A0', '#FFEC8A', '#8DBBFF', '#E4B3FF', '#8EEFEF', '#FFFFFF'];
+                '#8A9099', '#FF948A', '#8CF5A0', '#FFEC8A', '#8DBBFF', '#E4B3FF', '#8EEFEF', '#FFFFFF'].map(rgb);
 // One of xterm's 256 colours: the 16 above, a cube of 6x6x6, 24 greys.
 const color = n => {
   n &= 255;
   if (n < 16) return COLORS[n];
-  if (n > 231) return `rgb(${[0, 0, 0].fill((n - 232) * 10 + 8)})`;
-  const level = v => (v ? v * 40 + 55 : 0);
-  return `rgb(${level(Math.floor((n - 16) / 36))},${level(Math.floor((n - 16) / 6) % 6)},${level((n - 16) % 6)})`;
+  if (n > 231) return Array(3).fill((n - 232) * 10 + 8);
+  return [36, 6, 1].map(step => Math.floor((n - 16) / step) % 6).map(v => (v ? v * 40 + 55 : 0));
 };
+// How bright the eye takes a colour to be, from 0 to 1 (WCAG's relative luminance).
+const light = c => c.reduce((sum, v, i) => {
+  v /= 255;
+  return sum + [0.2126, 0.7152, 0.0722][i] * (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+}, 0);
 
 // How a character looks. There is one object per look, so two cells look alike
 // exactly when they hold the same pen, and a run of them is one element.
 const pens = new Map();
 const pen = look => {
-  const key = [look.fg, look.bg, look.bold, look.dim, look.italic, look.under, look.inverse].map(v => v || '').join();
+  const key = [look.fg, look.bg, look.bold, look.dim, look.italic, look.under, look.inverse].map(v => v || '').join('|');
   let p = pens.get(key);
   if (!p) {
     // A program that paints in millions of colours must not fill the memory with them.
@@ -36,12 +42,17 @@ const pen = look => {
       pens.clear();
       pens.set(PLAIN.key, PLAIN);
     }
-    let { fg, bg } = look;
-    if (look.inverse) [fg, bg] = [bg || BG, fg || FG];
+    let fg = look.fg || FG, bg = look.bg || BG;
+    if (look.inverse) [fg, bg] = [bg, fg];
+    // Programs pick pairs for a palette with dark colours: blue on green in `ls`, white
+    // on red in menus. These colours are bright, to be read on a dark ground, and such
+    // text would vanish. It is drawn dark or pale instead.
+    const [a, b] = [light(fg), light(bg)];
+    if ((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) < 2) fg = b > 0.25 ? BG : PALE;
     p = { ...look, key,
-          css: (fg ? `color:${fg};` : '') + (bg ? `background:${bg};` : '') + (look.bold ? 'font-weight:bold;' : '') +
-               (look.dim ? 'opacity:.6;' : '') + (look.italic ? 'font-style:italic;' : '') +
-               (look.under ? 'text-decoration:underline;' : '') };
+          css: (fg === FG ? '' : `color:rgb(${fg});`) + (bg === BG ? '' : `background:rgb(${bg});`) +
+               (look.bold ? 'font-weight:bold;' : '') + (look.dim ? 'opacity:.6;' : '') +
+               (look.italic ? 'font-style:italic;' : '') + (look.under ? 'text-decoration:underline;' : '') };
     pens.set(key, p);
   }
   return p;
@@ -383,7 +394,7 @@ class Terminal {
         // One of the 256, or red, green and blue.
         const which = v === 38 ? 'fg' : 'bg';
         if (n[i + 1] === 5) look[which] = color(n[i + 2] || 0);
-        else if (n[i + 1] === 2) look[which] = `rgb(${n.slice(i + 2, i + 5).map(part => part & 255)})`;
+        else if (n[i + 1] === 2) look[which] = [2, 3, 4].map(k => n[i + k] & 255);
         i += n[i + 1] === 5 ? 2 : 4;
       }
     }
@@ -477,7 +488,7 @@ const STYLE = `
   /* The device moves up to make room for the terminal. */
   body.f1term { padding-bottom: var(--f1term); }
   body.f1term #photo { max-height: calc(92vh - 48px - var(--f1term)); }
-  #f1term { position: fixed; left: 0; right: 0; bottom: 0; z-index: 8; background: ${BG};
+  #f1term { position: fixed; left: 0; right: 0; bottom: 0; z-index: 8; background: rgb(${BG});
             border-top: 1px solid #2A2F37; font: 13px system-ui, sans-serif; color: #8A9099; }
   body.f1open #f1term { right: 300px; }
   #f1term.bell { border-top-color: #FF8200; }
@@ -490,12 +501,14 @@ const STYLE = `
   /* No padding above and below: scrolled to its end it would show a strip of the line before the screen. */
   #f1term .rows { margin: 4px 0; padding: 0 8px; overflow: hidden scroll; outline: none; cursor: text; white-space: pre;
                   font: 13px/${LINE}px ui-monospace, 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace;
-                  font-variant-ligatures: none; color: ${FG}; scrollbar-color: #3A404A transparent; }
+                  font-variant-ligatures: none; color: rgb(${FG}); scrollbar-color: #3A404A transparent; }
   #f1term .rows div { height: ${LINE}px; }
-  #f1term .rows .wide { display: inline-block; width: 2ch; }
+  /* As high as the row: a coloured ground would leave a dark line between two rows. */
+  #f1term .rows span { display: inline-block; height: 100%; vertical-align: top; }
+  #f1term .rows .wide { width: 2ch; }
   /* The cursor: a block while the terminal has the keyboard, a frame while it has not. */
   #f1term .rows .cursor { outline: 1px solid #8A9099; outline-offset: -1px; }
-  #f1term:focus-within .rows .cursor { color: ${BG} !important; background: ${FG} !important; outline: 0; }
+  #f1term:focus-within .rows .cursor { color: rgb(${BG}) !important; background: rgb(${FG}) !important; outline: 0; }
   /* Takes what is typed and pasted; not for looking at. */
   #f1term textarea { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0;
                      opacity: 0; resize: none; }
@@ -530,7 +543,9 @@ export function openTerminal(laptop, title, closed) {
   let live = false;
   const type = text => {
     if (!live) return;
-    ws.send(encoder.encode(text));
+    // In pieces: the proxy takes no message of more than a megabyte, and a paste can be long.
+    const bytes = encoder.encode(text);
+    for (let i = 0; i < bytes.length; i += 65536) ws.send(bytes.subarray(i, i + 65536));
     box.scrollTop = box.scrollHeight;
   };
   let term = null;
