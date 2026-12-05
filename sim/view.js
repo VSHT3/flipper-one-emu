@@ -492,6 +492,7 @@
        button('Factory reset', () => {
          if (confirm('Erase everything stored on this Flipper and start it again?')) leave('Starting again, as new. This takes a moment.', 'restart', '--reset');
        }),
+       button('Suspend', () => leave('Suspended. `f1emu start` picks up right here, in a few seconds.', 'stop', '--suspend')),
        button('Shut down', () => {
          if (confirm('Shut this Flipper down?')) leave('Shut down. `f1emu start` brings it back.', 'stop');
        })));

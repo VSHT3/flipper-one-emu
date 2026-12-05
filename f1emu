@@ -433,12 +433,29 @@ class Instance:
             raise Fail(said.removeprefix("Error: "))
         return said
 
+    def ssh_shared(self, root):
+        return self.dir / f"ssh-{'root' if root else 'user'}"
+
     def ssh_base(self, tool="ssh", root=False):
         port_flag = "-P" if tool == "scp" else "-p"
+        # One connection per user stays open and the commands share it. Each new
+        # connection costs the emulated guest a key exchange: half a second on a
+        # fast PC, several on a slow one, and the page asks for the state every
+        # second or two. The path of a socket has a short limit.
+        shared = self.ssh_shared(root)
+        share = ["-o", "ControlMaster=auto", "-o", f"ControlPath={shared}", "-o", "ControlPersist=120",
+                 "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"] if len(str(shared)) < 100 else []
         return [tool, "-i", str(SSH_KEY), port_flag, str(self.state["ssh_port"]),
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "LogLevel=ERROR", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10"], \
+                "-o", "LogLevel=ERROR", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10", *share], \
             f"{'root' if root else 'user'}@127.0.0.1"
+
+    def ssh_hangup(self):
+        """Close the shared connections: the guest at their far end is going away, or back in time."""
+        for root in (False, True):
+            if self.ssh_shared(root).exists():
+                subprocess.run(["ssh", "-O", "exit", "-o", f"ControlPath={self.ssh_shared(root)}", "f1emu"],
+                               capture_output=True, timeout=10)
 
     def ssh(self, command, root=False, timeout=30, check=True):
         base, target = self.ssh_base(root=root)
@@ -565,6 +582,23 @@ def credentials(pubkey):
                     for name, value in creds.items())
 
 
+def qemu_version():
+    return run(["qemu-system-aarch64", "--version"]).stdout.splitlines()[0]
+
+
+# The snapshot `f1emu suspend` leaves for the next start: disk and memory, so that
+# start has nothing to boot. On a PC that emulates the ARM processor the OS takes
+# 20 to 90 seconds to come up; reading the state back takes two or three.
+SUSPEND_TAG = "f1emu-suspend"
+
+
+def forget_suspend(inst):
+    """Drop a suspended state that is not going to be resumed."""
+    if inst.state.get("suspended"):
+        run(["qemu-img", "snapshot", "-d", SUSPEND_TAG, inst.disk], check=False)
+        inst.save(suspended=None)
+
+
 def qemu_command(inst, meta, entry, boot, opts):
     kvm = platform.machine() == "aarch64" and os.access("/dev/kvm", os.R_OK | os.W_OK)
     if kvm:
@@ -579,7 +613,7 @@ def qemu_command(inst, meta, entry, boot, opts):
         # of 24 with a named model). QEMU 11 boots `max` every time and ten
         # seconds sooner than a named model. Untested in between, so only 11 and
         # later get `max`.
-        version = re.search(r"version (\d+)", run(["qemu-system-aarch64", "--version"]).stdout)
+        version = re.search(r"version (\d+)", qemu_version())
         cpu = "max,pauth=off" if version and int(version.group(1)) >= 11 else "cortex-a72"
         machine = ["-M", "virt,acpi=off", "-accel", "tcg,thread=multi", "-cpu", cpu]
     # The Flipper kernel is device-tree only: with ACPI tables present it finds no
@@ -773,29 +807,65 @@ def cmd_start(a):
         "append": a.append or "", "forward": a.forward, "network": not a.no_network,
         "ephemeral": a.ephemeral, "display": a.display, "qemu_arg": a.qemu_arg,
     }
+    # A suspended state is the memory of one particular machine: it comes back
+    # only into the same one, under the same QEMU. Anything asked for that would
+    # make another machine means starting afresh.
+    resume = bool(state.get("suspended")) and not a.print_command
+    if resume:
+        other = [flag for flag, given in (("--memory", a.memory), ("--cpus", a.cpus), ("--append", a.append),
+                                          ("--qemu-arg", a.qemu_arg), ("--kernel", a.kernel), ("--ephemeral", a.ephemeral),
+                                          ("--no-network", a.no_network), ("--profile", profile != state["profile"])) if given]
+        if other or state["suspended"] != qemu_version():
+            say("Not resuming the suspended state: " + (f"{', '.join(other)} asks for another machine" if other
+                                                       else "QEMU has changed since") + "; starting afresh")
+            forget_suspend(inst)
+            resume = False
+        else:
+            opts |= state["machine"]
     inst.save(build=meta["name"], variant=meta["variant"], profile=entry["profile"], kernel=entry["version"],
               port=opts["port"], ssh_port=opts["ssh_port"], guest_port=opts["guest_port"], listen=listen,
-              ephemeral=a.ephemeral, start_args=a.start_args)
+              ephemeral=a.ephemeral, start_args=a.start_args,
+              machine={key: opts[key] for key in ("memory", "cpus", "append", "network", "qemu_arg")})
     cmd = qemu_command(inst, meta, entry, boot, opts)
     if a.print_command:
         print(" ".join(f"'{c}'" if " " in c else c for c in cmd))
         return
-    for stale in (inst.console, inst.qmp_sock, inst.pid_file):
-        stale.unlink(missing_ok=True)
-    say(f"Starting Flipper OS build {meta['name']}, profile {entry['profile']}, kernel {entry['version']}")
+    say(("Resuming" if resume else "Starting") + f" Flipper OS build {meta['name']}, profile {entry['profile']}, kernel {entry['version']}")
     if entry["profile"] != "Minimal" and not a.video:
         warn("this profile's desktop is on the video output; turn it on with --video or in the remote view")
-    with open(inst.qemu_log, "w") as log:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-    try:
-        took = wait_ready(inst, proc, a.timeout or conf["boot_timeout"])
-    except KeyboardInterrupt:
-        proc.terminate()
-        raise Fail("interrupted; the emulator was stopped")
+    inst.ssh_hangup()
+    while True:
+        for stale in (inst.console, inst.qmp_sock, inst.pid_file):
+            stale.unlink(missing_ok=True)
+        with open(inst.qemu_log, "w") as log:
+            proc = subprocess.Popen(cmd + (["-loadvm", SUSPEND_TAG] if resume else []), stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=log, start_new_session=True)
+        try:
+            took = wait_ready(inst, proc, 60 if resume else a.timeout or conf["boot_timeout"])
+            break
+        except KeyboardInterrupt:
+            proc.terminate()
+            raise Fail("interrupted; the emulator was stopped")
+        except Fail as e:
+            if not resume:
+                raise
+            warn(f"the suspended state did not come back ({str(e).splitlines()[-1][:200]}); starting afresh")
+            proc.kill()
+            proc.wait()
+            forget_suspend(inst)
+            resume = False
     if grown:
         inst.ssh("btrfs filesystem resize max /", root=True, check=False)
-    say(f"Flipper OS is up after {took:.0f}s")
-    notify(f"Flipper OS is up after {took:.0f}s")
+    if resume:
+        inst.hmp(f"delvm {SUSPEND_TAG}", timeout=60)
+        inst.save(suspended=None)
+        # The guest's clock stood still while it was away.
+        try:
+            inst.ssh(f"date -s @{int(time.time())}", root=True, check=False)
+        except subprocess.TimeoutExpired:
+            pass
+    say(f"Flipper OS is {'back' if resume else 'up'} after {took:.0f}s")
+    notify(f"Flipper OS is {'back' if resume else 'up'} after {took:.0f}s")
     mic = a.mic or conf["mic"]
     if (conf["audio"] or mic) and not a.no_audio and opts["network"]:
         try:
@@ -803,6 +873,8 @@ def cmd_start(a):
         except (Fail, subprocess.TimeoutExpired) as e:
             warn(f"no sound: {e}")
     kinds = [] if a.no_sim else sim_kinds(a.sim.split(",")) if a.sim else sim_kinds(conf["sim"]) if conf["sim"] else []
+    if resume and not a.sim:
+        kinds = []      # whatever was loaded when it was suspended still is
     if kinds:
         try:
             sim_on(inst, kinds)
@@ -822,7 +894,7 @@ def cmd_start(a):
         warn(f"port {a.port or conf['port']} was busy, using {opts['port']}")
     open_view(inst, a.open or conf["open"])
     return {"name": inst.name, "url": inst.view_url(), "ssh_port": opts["ssh_port"], "build": meta["name"],
-            "profile": entry["profile"], "kernel": entry["version"], "boot_seconds": round(took)}
+            "profile": entry["profile"], "kernel": entry["version"], "boot_seconds": round(took), "resumed": resume}
 
 
 def cmd_stop(a):
@@ -836,7 +908,16 @@ def cmd_stop(a):
             if not a.all:
                 say(f"Instance '{inst.name}' is not running")
             continue
-        if not a.force:
+        suspend = a.suspend and not (a.all and inst.state.get("ephemeral"))
+        if suspend:
+            if inst.state.get("ephemeral"):
+                raise Fail(f"instance '{inst.name}' is ephemeral and keeps nothing to come back to; use `f1emu stop`")
+            if "machine" not in inst.state:
+                raise Fail(f"instance '{inst.name}' was started by an older f1emu; stop and start it once, then it can be suspended")
+            say(f"Suspending '{inst.name}'")
+            inst.hmp(f"savevm {SUSPEND_TAG}", timeout=300)
+            inst.save(suspended=qemu_version())
+        elif not a.force:
             say(f"Shutting down '{inst.name}'")
             try:
                 inst.ssh("systemctl poweroff", root=True, timeout=15, check=False)
@@ -847,7 +928,7 @@ def cmd_stop(a):
                     break
                 time.sleep(0.5)
         if inst.running():
-            if not a.force:
+            if not a.force and not suspend:
                 warn("the OS did not shut down by itself; stopping the emulator")
             try:
                 inst.qmp("quit")
@@ -858,8 +939,9 @@ def cmd_stop(a):
                     break
                 time.sleep(0.25)
         run(["pkill", "-f", f"_viewer -n {inst.name}$"], check=False)
+        inst.ssh_hangup()
         inst.pid_file.unlink(missing_ok=True)
-        say(f"Instance '{inst.name}' stopped")
+        say(f"Instance '{inst.name}' " + ("suspended; `f1emu start` picks up where it was" if suspend else "stopped"))
 
 
 def cmd_status(a):
@@ -870,13 +952,14 @@ def cmd_status(a):
     for inst in instances:
         s = inst.state
         up = inst.running()
-        line = f"{inst.name:12} {'running' if up else 'stopped':8} build {s['build']:6} {s['profile']:12}"
+        line = f"{inst.name:12} {'running' if up else 'suspended' if s.get('suspended') else 'stopped':9} build {s['build']:6} {s['profile']:12}"
         if up:
             line += f" {inst.view_url()}  ssh :{s['ssh_port']}" + ("  (ephemeral)" if s.get("ephemeral") else "")
         elif inst.disk.exists():
             line += f" disk {inst.disk.stat().st_size / 1e6:.0f} MB of changes"
         print(line)
-        listed.append({"name": inst.name, "running": up, "build": s["build"], "profile": s["profile"],
+        listed.append({"name": inst.name, "running": up, "suspended": bool(s.get("suspended")) and not up,
+                       "build": s["build"], "profile": s["profile"],
                        "url": inst.view_url() if up else None, "ssh_port": s["ssh_port"] if up else None,
                        "ephemeral": bool(s.get("ephemeral"))})
     return listed
@@ -1155,10 +1238,13 @@ def cmd_snapshot(a):
         raise Fail("snapshot names are up to 40 letters, digits, '_', '.' and '-'")
     if not live:
         flag = {"save": "-c", "load": "-a", "delete": "-d"}[a.action]
+        if a.action == "load":
+            forget_suspend(inst)        # resuming would put the disk back to where it was suspended
         run(["qemu-img", "snapshot", flag, a.tag, inst.disk])
     elif a.action == "load":
         # Of a running instance the memory is saved too: loading goes back to
         # that very moment, with no boot. QEMU leaves the guest paused after it.
+        inst.ssh_hangup()
         try:
             inst.hmp(f"loadvm {a.tag}", timeout=300)
         finally:
@@ -1672,7 +1758,7 @@ def cmd_viewer(a):
         """Carry out one of the page's requests by running the f1emu command for it."""
         if not args or not all(re.fullmatch(r"[\w .=-]{1,48}", x) for x in args):
             raise ValueError
-        if args in (["stop"], ["restart"], ["restart", "--reset"]):
+        if args in (["stop"], ["stop", "--suspend"], ["restart"], ["restart", "--reset"]):
             # Both end this proxy too, so the command must outlive it.
             subprocess.Popen(me + [args[0], *named, *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
@@ -2147,6 +2233,11 @@ def main():
     s = add("stop", cmd_stop, "shut the OS down cleanly")
     s.add_argument("--force", action="store_true", help="kill the emulator without a clean shutdown")
     s.add_argument("--all", action="store_true", help="stop every instance")
+    s.add_argument("--suspend", action="store_true", help="keep the running state instead of shutting down; "
+                   "the next `f1emu start` is back in a few seconds, with no boot")
+
+    s = add("suspend", cmd_stop, "stop, keeping the running state: the next start takes seconds (same as stop --suspend)")
+    s.set_defaults(suspend=True, force=False, all=False)
 
     add("status", cmd_status, "list instances", instance=False)
 
