@@ -294,7 +294,7 @@ def ask(words):
                 code = int(stream.readline())
                 said = stream.read().strip()
     except (OSError, ValueError):
-        code, said = 2, "the input devices are not there: run `f1emu sim on`"
+        code, said = 2, "the buttons and the touchpad are not there; run `f1emu sim on`"
     print(said, file=sys.stderr if code else sys.stdout)
     return code
 

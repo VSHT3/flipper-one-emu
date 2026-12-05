@@ -1105,9 +1105,14 @@ def cmd_copy(a):
 
 
 def input_devices(inst, words, timeout=30):
-    """Hand a command to the guest's own buttons and touchpad (sim/input): its exit code and what it said."""
+    """Hand a command to the guest's own buttons and touchpad (sim/input): its exit code and what it said.
+
+    The code is 0 when done, 1 when refused, and 2 when the devices cannot be used.
+    """
     done = inst.ssh("/run/f1emu/input " + " ".join(shlex.quote(str(word)) for word in words),
                     root=True, timeout=timeout, check=False)
+    if done.returncode in (126, 127):       # the shell did not find the program: nothing was turned on
+        return 2, "the buttons and the touchpad are not there; run `f1emu sim on`"
     return done.returncode, (done.stdout or done.stderr).strip()
 
 
