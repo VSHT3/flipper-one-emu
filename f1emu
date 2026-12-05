@@ -1566,7 +1566,7 @@ for l in eth0 eth1 wifi link; do d=/sys/class/leds/flipper-one:rgb:$l; echo led_
 echo bank=$(cd /sys/module/f1emu_sim/parameters 2>/dev/null && cat ext_dir ext_out ext_in 2>/dev/null)
 echo lines=$(cd /sys/kernel/config/gpio-aggregator/ext_gpio 2>/dev/null && for l in line*; do echo ${l#line}:$(cat $l/name):$(cat $l/offset); done)
 sed -n 's/^ ssid="\(.*\)"$/net=\1/p; s/^ psk="\(.*\)"$/psk=\1/p' /run/f1emu/ap?.conf 2>/dev/null
-/usr/bin/nmcli -t -f SSID,SIGNAL,SECURITY device wifi list --rescan no 2>/dev/null | sed 's/^/scan=/'
+/usr/bin/nmcli -t -f SSID,SIGNAL,SECURITY,FREQ device wifi list --rescan no 2>/dev/null | sed 's/^/scan=/'
 true
 """
 
@@ -1787,11 +1787,11 @@ def sim_state(inst):
             networks[-1]["password"] = value
         elif found:
             raw[key] = value
-    # How strongly the Flipper's card heard each network in its last scan (percent) and
-    # how the network is secured ("" is open); neither for one it did not hear.
+    # How strongly the Flipper's card heard each network in its last scan (percent), how
+    # the network is secured ("" is open) and its frequency in MHz; none for one it did not hear.
     scan = wifi_scan(scanned)
     for network in networks:
-        network["signal"], network["security"] = scan.get(network["ssid"], (None, None))
+        network["signal"], network["security"], network["freq"] = scan.get(network["ssid"], (None, None, None))
     watts = int(raw["current"] or 0) * int(raw["voltage"] or 0) / 1e12
     sim = [kind for kind, module in SIM_MODULES.items() if module in raw["mods"]]
     if raw["eth1"]:
@@ -1833,25 +1833,31 @@ def sim_state(inst):
 
 
 def wifi_scan(lines):
-    """{name: (signal in percent, security)} from `nmcli -t -f SSID,SIGNAL,SECURITY device wifi list`.
+    """{name: (signal in percent, security, MHz)} from `nmcli -t -f SSID,SIGNAL,SECURITY,FREQ device wifi list`.
 
     Read as flipctl's Wi-Fi page reads it: nameless networks dropped, a name
     heard from several access points kept once, at its strongest.
     """
     seen = {}
     for line in lines:
-        found = re.fullmatch(r"(.+):(\d+):([^:]*)", line)
+        found = re.fullmatch(r"(.+):(\d+):([^:]*):(\d+) MHz", line)
         if found:
             # nmcli writes a colon inside a name as `\:` and a backslash as `\\`.
             ssid, signal = re.sub(r"\\(.)", r"\1", found[1]), int(found[2])
-            if signal > seen.get(ssid, (-1, ""))[0]:
-                seen[ssid] = (signal, found[3])
+            if signal > seen.get(ssid, (-1,))[0]:
+                seen[ssid] = (signal, found[3], int(found[4]))
     return seen
 
 
+def wifi_band(freq):
+    """The band a frequency in MHz lies in, as it is named on a router's box."""
+    return "2.4 GHz" if freq < 3000 else "5 GHz" if freq < 5950 else "6 GHz"
+
+
 def wifi_table(networks, joined):
-    """Lines for people: name, signal, security, the password of a simulated network, whether the Flipper is on it."""
+    """Lines for people: name, signal, band, security, the password of a simulated network, whether the Flipper is on it."""
     return [f"{n['ssid']:<24}{'%3d%%' % n['signal'] if n['signal'] is not None else '   -'}  "
+            f"{wifi_band(n['freq']) if n['freq'] else '-':<9}"
             f"{'open' if n['security'] == '' else n['security'] or '-':<6}{n['password'] or '':<24}"
             f"{'joined' if n['ssid'] == joined else ''}".rstrip() for n in networks]
 
@@ -1864,12 +1870,12 @@ def wifi_networks(inst):
     known = {n["ssid"]: n["password"] for n in state["networks"]}
     # Unlike the state's look at the last scan, this has NetworkManager scan again if that
     # one is old. A list asked for while a scan is running comes back empty: ask again.
-    scan = wifi_scan(inst.ssh("for i in 1 2 3 4 5; do l=$(/usr/bin/nmcli -t -f SSID,SIGNAL,SECURITY device wifi list "
+    scan = wifi_scan(inst.ssh("for i in 1 2 3 4 5; do l=$(/usr/bin/nmcli -t -f SSID,SIGNAL,SECURITY,FREQ device wifi list "
                               "ifname wlan0); [ -z \"$l\" ] || break; sleep 2; done; printf '%s\\n' \"$l\"",
                               root=True, timeout=60, check=False).stdout.splitlines())
-    return [{"ssid": ssid, "signal": signal, "security": security, "password": known.get(ssid),
+    return [{"ssid": ssid, "signal": signal, "security": security, "freq": freq, "password": known.get(ssid),
              "joined": ssid == state["ssid"]}
-            for ssid, (signal, security) in sorted(scan.items(), key=lambda found: -found[1][0])]
+            for ssid, (signal, security, freq) in sorted(scan.items(), key=lambda found: -found[1][0])]
 
 
 # Joining a network the way flipctl's Wi-Fi page does (`connect` in its wifi.rs), so the
@@ -1952,6 +1958,11 @@ def wifi_join(inst, ssid, password):
                        if password else f"'{ssid}' wants a password; give it after the name")
         if "No network with SSID" in said:
             raise Fail(f"no network called '{ssid}' is in range; `f1emu sim wifi` lists the ones that are")
+        # A WPA3 access point does not tell a wrong password from a stranger: it just never
+        # answers, and NetworkManager gives the network up as gone.
+        if password and "network could not be found" in said:
+            raise Fail(f"'{ssid}' did not let the Flipper in, which is all a WPA3 network says to a wrong password; "
+                       "`f1emu sim wifi` shows the simulated networks' passwords")
         reason = [line for line in said.splitlines() if line.startswith("Error:")] or said.strip().splitlines()
         raise Fail(f"the Flipper could not join '{ssid}': {(reason or ['no reason given'])[-1].removeprefix('Error: ')}")
 

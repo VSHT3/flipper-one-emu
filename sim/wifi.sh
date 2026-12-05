@@ -33,10 +33,9 @@ ap() {  # ap RADIO SSID FREQ SIGNAL [PASSWORD [wpa3]]; SIGNAL is how strong it a
     ip netns exec f1sim iw phy "$phy" info | grep -E "\* $3(\.0)? MHz" | grep -qvE 'disabled|no IR' || return 0
   fi
   {
-    if [ "$3" -gt 3000 ]; then
-      # Without a look around first, so that it is known at once whether it started.
-      printf 'ap_scan=2\n'
-    fi
+    # Without a look around first (seconds, now that there are three bands to look
+    # at): the network is there at once, in the Flipper's first scan.
+    printf 'ap_scan=2\n'
     if [ "$3" -gt 5950 ]; then
       e=$(he $((($3 - 5950) / 5)))
       # 6 GHz knows only WPA3, with the password turned into a key either way.

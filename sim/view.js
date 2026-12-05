@@ -694,8 +694,9 @@
       listed = list;
       networks.replaceChildren(...(state.networks || []).map(n => {
         const joined = n.ssid === state.ssid;
-        const how = n.password ? [n.security ? n.security + ' · ' : '', el('code', { textContent: n.password, title: 'Password' })]
-          : ['open'];
+        const band = n.freq ? (n.freq < 3000 ? '2.4' : n.freq < 5950 ? '5' : '6') + ' GHz · ' : '';
+        const how = n.password ? [band + (n.security ? n.security + ' · ' : ''), el('code', { textContent: n.password, title: 'Password' })]
+          : [band + 'open'];
         return el('li', { className: joined ? 'joined' : '' }, strength(n.signal), el('b', { textContent: n.ssid, title: n.ssid }),
                   joined ? button('Leave', () => act('wifi', 'leave'))
                     : button('Join', () => job(`Joining ${n.ssid}.`, () =>
