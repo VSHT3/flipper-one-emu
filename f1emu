@@ -1399,6 +1399,7 @@ echo ssid=$(iw dev wlan0 link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p')
 echo lap_eth1=$(ip netns exec laptop ip -4 -o addr show eth0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p')
 echo lap_usb=$(ip netns exec usblaptop ip -4 -o addr show usb0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p')
 sed -n 's/^ ssid="\(.*\)"$/net=\1/p; s/^ psk="\(.*\)"$/psk=\1/p' /run/f1emu/ap?.conf 2>/dev/null
+/usr/bin/nmcli -t -f SSID,SIGNAL,SECURITY device wifi list --rescan no 2>/dev/null | sed 's/^/scan=/'
 true
 """
 
@@ -1563,15 +1564,22 @@ def sim_on(inst, kinds):
 
 def sim_state(inst):
     """What the pretend hardware is doing right now, read from the guest itself."""
-    raw, networks = {}, []
+    raw, networks, scanned = {}, [], []
     for line in inst.ssh(SIM_STATE, root=True, timeout=15).stdout.splitlines():
         key, found, value = line.partition("=")
         if key == "net":
             networks.append({"ssid": value, "password": None})
+        elif key == "scan":
+            scanned.append(value)
         elif key == "psk" and networks:
             networks[-1]["password"] = value
         elif found:
             raw[key] = value
+    # How strongly the Flipper's card heard each network in its last scan (percent) and
+    # how the network is secured ("" is open); neither for one it did not hear.
+    scan = wifi_scan(scanned)
+    for network in networks:
+        network["signal"], network["security"] = scan.get(network["ssid"], (None, None))
     watts = int(raw["current"] or 0) * int(raw["voltage"] or 0) / 1e12
     sim = [kind for kind, module in SIM_MODULES.items() if module in raw["mods"]]
     if raw["eth1"]:
@@ -1607,6 +1615,125 @@ def sim_state(inst):
         "draw_w": round(max(0.0, -watts), 2),
         "input_w": round(watts + 0.96, 2) if raw["cable"] in ("charger", "laptop") else 0.0,
     }
+
+
+def wifi_scan(lines):
+    """{name: (signal in percent, security)} from `nmcli -t -f SSID,SIGNAL,SECURITY device wifi list`.
+
+    Read as flipctl's Wi-Fi page reads it: nameless networks dropped, a name
+    heard from several access points kept once, at its strongest.
+    """
+    seen = {}
+    for line in lines:
+        found = re.fullmatch(r"(.+):(\d+):([^:]*)", line)
+        if found:
+            # nmcli writes a colon inside a name as `\:` and a backslash as `\\`.
+            ssid, signal = re.sub(r"\\(.)", r"\1", found[1]), int(found[2])
+            if signal > seen.get(ssid, (-1, ""))[0]:
+                seen[ssid] = (signal, found[3])
+    return seen
+
+
+def wifi_table(networks, joined):
+    """Lines for people: name, signal, security, the password of a simulated network, whether the Flipper is on it."""
+    return [f"{n['ssid']:<24}{'%3d%%' % n['signal'] if n['signal'] is not None else '   -'}  "
+            f"{'open' if n['security'] == '' else n['security'] or '-':<6}{n['password'] or '':<24}"
+            f"{'joined' if n['ssid'] == joined else ''}".rstrip() for n in networks]
+
+
+def wifi_networks(inst):
+    """The networks the Flipper's Wi-Fi card hears, strongest first, and which one it has joined."""
+    state = sim_state(inst)
+    if "wifi" not in state["sim"]:
+        raise Fail("the simulated Wi-Fi is not loaded; run `f1emu sim on wifi`")
+    known = {n["ssid"]: n["password"] for n in state["networks"]}
+    # Unlike the state's look at the last scan, this has NetworkManager scan again if that
+    # one is old. A list asked for while a scan is running comes back empty: ask again.
+    scan = wifi_scan(inst.ssh("for i in 1 2 3 4 5; do l=$(/usr/bin/nmcli -t -f SSID,SIGNAL,SECURITY device wifi list "
+                              "ifname wlan0); [ -z \"$l\" ] || break; sleep 2; done; printf '%s\\n' \"$l\"",
+                              root=True, timeout=60, check=False).stdout.splitlines())
+    return [{"ssid": ssid, "signal": signal, "security": security, "password": known.get(ssid),
+             "joined": ssid == state["ssid"]}
+            for ssid, (signal, security) in sorted(scan.items(), key=lambda found: -found[1][0])]
+
+
+# Joining a network the way flipctl's Wi-Fi page does (`connect` in its wifi.rs), so the
+# device ends up with the same profiles as after a join from its own menu. $1 is the
+# network's name; $2 its password, empty for an open network or a saved profile's own.
+# A new password for a saved network goes into its profile; any other join may make a
+# profile. NetworkManager answers a refused password by waiting for another (state 60,
+# need-auth), which it also passes through at the start of every join: seen twice in a
+# row it is a refusal. A join that fails leaves the profiles as they were.
+WIFI_JOIN = r"""
+n=/usr/bin/nmcli err=/run/f1emu/join.err
+[ -e /sys/class/net/wlan0 ] || exit 3
+ssid=$1 pass=$2 saved= old=
+before=$($n -t -f UUID connection show)
+if [ -n "$pass" ]; then
+  for u in $($n -t -f UUID,TYPE connection show | sed -n 's/:802-11-wireless$//p'); do
+    id=$($n -e no -g connection.id connection show uuid $u)
+    # The OS's own access point profiles are not networks somebody joined.
+    case $id in wifi-router*|flipper-*) continue ;; esac
+    if [ "$id" = "$ssid" ] || [ "$($n -e no -g 802-11-wireless.ssid connection show uuid $u)" = "$ssid" ]; then
+      saved=$u
+      break
+    fi
+  done
+fi
+if [ -n "$saved" ]; then
+  old=$($n -s -e no -g 802-11-wireless-security.psk connection show uuid $saved)
+  $n connection modify uuid $saved 802-11-wireless-security.psk "$pass" || exit 1
+  set -- connection up uuid $saved
+elif [ -n "$pass" ]; then
+  set -- device wifi connect "$ssid" password "$pass" ifname wlan0
+else
+  set -- device wifi connect "$ssid" ifname wlan0
+fi
+$n --wait 30 "$@" >/dev/null 2>$err &
+job=$!
+waiting=0
+while kill -0 $job 2>/dev/null; do
+  sleep 0.5
+  if $n -t -f GENERAL.STATE device show wlan0 2>/dev/null | grep -q '^GENERAL.STATE:60 '; then
+    if [ $waiting = 1 ]; then
+      kill $job
+      echo 'Secrets were required, but not provided' > $err
+      break
+    fi
+    waiting=1
+  else
+    waiting=0
+  fi
+done
+wait $job && exit 0
+if [ -n "$saved" ]; then
+  $n connection down uuid $saved >/dev/null 2>&1
+  [ -z "$old" ] || $n connection modify uuid $saved 802-11-wireless-security.psk "$old"
+else
+  for u in $($n -t -f UUID connection show); do
+    echo "$before" | grep -qx $u || $n connection delete uuid $u >/dev/null 2>&1
+  done
+fi
+cat $err
+exit 1
+"""
+
+
+def wifi_join(inst, ssid, password):
+    """Have the Flipper join a Wi-Fi network; an empty password is for an open one."""
+    done = inst.ssh(f"set -- {shlex.quote(ssid)} {shlex.quote(password)}\n{WIFI_JOIN}", root=True, timeout=90, check=False)
+    if done.returncode == 3:
+        raise Fail("the simulated Wi-Fi is not loaded; run `f1emu sim on wifi`")
+    if done.returncode:
+        said = done.stdout + done.stderr
+        # What nmcli says when the access point refused the password, in the two forms flipctl looks for.
+        if "802-11-wireless-security.psk" in said or "Secrets were required" in said:
+            raise Fail(f"wrong password for '{ssid}'; `f1emu sim wifi` shows the simulated networks' passwords"
+                       if password else f"'{ssid}' wants a password; give it after the name")
+        if "No network with SSID" in said:
+            raise Fail(f"no network called '{ssid}' is in range; `f1emu sim wifi` lists the ones that are")
+        reason = [line for line in said.splitlines() if line.startswith("Error:")] or said.strip().splitlines()
+        raise Fail(f"the Flipper could not join '{ssid}': {(reason or ['no reason given'])[-1].removeprefix('Error: ')}")
 
 
 LAPTOPS = {"eth1": "laptop", "usb": "usblaptop"}     # port: the network namespace its laptop lives in
@@ -1711,6 +1838,37 @@ def cmd_sim(a):
                                      "| sort | head -1) " + shlex.join(a.values[1:])])
         else:
             raise Fail("use `sim laptop on`, `sim laptop off` or `sim laptop run COMMAND`")
+    elif a.action == "wifi":
+        if first == "join" and len(a.values) in (2, 3):
+            ssid, password = a.values[1], "".join(a.values[2:])
+            # Both go into a command for the guest's shell, quoted; these are the
+            # limits of a network's name and of a WPA password themselves.
+            if not 1 <= len(ssid.encode()) <= 32 or not ssid.isprintable():
+                raise Fail("a network's name is 1 to 32 bytes of printable text; `f1emu sim wifi` lists the ones in range")
+            if password and not re.fullmatch(r"[ -~]{8,63}|[0-9a-fA-F]{64}", password):
+                raise Fail("a Wi-Fi password is 8 to 63 letters, digits and signs; leave it out for an open network")
+            wifi_join(inst, ssid, password)
+            say(f"Joined {ssid}")
+        elif a.values == ["leave"]:
+            # The link goes down and the profile stays, as with flipctl's Disconnect. That one
+            # takes the profile down, after which NetworkManager joins another saved network
+            # by itself; disconnecting the card keeps it off the air until somebody joins one.
+            done = inst.ssh("[ -e /sys/class/net/wlan0 ] || exit 3; "
+                            "[ -n \"$(/usr/bin/nmcli -g GENERAL.CON-UUID device show wlan0)\" ] || exit 4; "
+                            "/usr/bin/nmcli device disconnect wlan0 2>&1", root=True, timeout=60, check=False)
+            if done.returncode == 3:
+                raise Fail("the simulated Wi-Fi is not loaded; run `f1emu sim on wifi`")
+            if done.returncode == 4:
+                raise Fail("the Flipper is on no Wi-Fi network; `f1emu sim wifi join NAME [PASSWORD]` joins one")
+            if done.returncode:
+                raise Fail(done.stdout.strip()[-300:] or "the guest did not answer; try again")
+            say("Left the Wi-Fi network")
+        elif not a.values:
+            found = wifi_networks(inst)
+            print("\n".join(wifi_table(found, next((n["ssid"] for n in found if n["joined"]), None))))
+            return found
+        else:
+            raise Fail("use `sim wifi` (the networks in range), `sim wifi join NAME [PASSWORD]` or `sim wifi leave`")
     elif a.action == "pcap":
         if not first:
             raise Fail("name the file to save the capture to")
@@ -1719,10 +1877,9 @@ def cmd_sim(a):
     else:
         state = sim_state(inst)
         on = state["sim"]
-        print(f"wifi     {'on, ' + (state['wifi'] or '') if 'wifi' in on else 'off'}")
+        print(f"wifi     {'on, ' + (state['wifi'] or '') + (', joined ' + state['ssid'] if state['ssid'] else '') if 'wifi' in on else 'off'}")
         if "wifi" in on:
-            print(inst.ssh("/usr/bin/nmcli -t -f SSID,SIGNAL,SECURITY device wifi list | sed 's/^/           /'",
-                           root=True).stdout.rstrip())
+            print("\n".join("           " + line for line in wifi_table(state["networks"], state["ssid"])))
         print(f"battery  {'on, %d%%, USB-C: %s, time x%d' % (state['level'], state['cable'], state['speed']) if 'battery' in on else 'off'}")
         print(f"modem    {'on, %s, %s, signal %d%%, %s SIM, radio %s' % (state['operator'], state['tech'], state['signal'], state['card'], 'on' if state['radio'] else 'off') if 'modem' in on else 'off'}")
         print(f"laptop   {'plugged into ETH1, ' + (state['laptops']['eth1'] or 'no address yet') if 'laptop' in on else 'off'}")
@@ -1730,7 +1887,7 @@ def cmd_sim(a):
 
 
 # What the page may ask `f1emu sim` for.
-VIEW_ACTIONS = ("on", "battery", "modem", "usb", "laptop")
+VIEW_ACTIONS = ("on", "battery", "modem", "usb", "laptop", "wifi")
 
 
 def cmd_viewer(a):
@@ -2281,10 +2438,10 @@ def main():
     add("umount", cmd_umount, "release the shared folders of an instance")
 
     s = add("sim", cmd_sim, "pretend hardware: Wi-Fi networks, battery, USB-C cable, 5G modem, a laptop on ETH1, captures")
-    s.add_argument("action", choices=("on", "battery", "usb", "modem", "laptop", "pcap", "status"))
+    s.add_argument("action", choices=("on", "battery", "usb", "modem", "laptop", "wifi", "pcap", "status"))
     s.add_argument("values", nargs="*", help="on: wifi battery modem laptop video (default: the first three); "
                    "battery: level 0-100; usb: none, charger, device or laptop; laptop: on, off or run COMMAND; "
-                   "pcap: file to save")
+                   "wifi: nothing (the networks in range), join NAME [PASSWORD] or leave; pcap: file to save")
     s.add_argument("--charging", action="store_true", help="battery: plugged in")
     s.add_argument("--discharging", action="store_true", help="battery: on battery power")
     s.add_argument("--speed", type=int, metavar="N", help="battery: empty and fill N times faster than a real one "

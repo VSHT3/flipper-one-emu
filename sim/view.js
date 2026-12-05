@@ -83,12 +83,26 @@
                                     border-radius: 6px; padding: 3px 6px; min-width: 0; flex: 1; }
     #f1side input[type=number] { flex: 0 0 44px; }
     #f1side input[type=range] { padding: 0; border: 0; background: none; accent-color: #FF8200; }
+    /* A switch: its knob is a dot painted into the background, left for off, right for on. */
+    #f1side input.switch { appearance: none; flex: 0 0 34px; height: 18px; margin: 0; padding: 0; border-radius: 9px;
+                           cursor: pointer;
+                           background: radial-gradient(circle at 8px 50%, #8A9099 5.5px, transparent 6px) #14171C; }
+    #f1side input.switch:checked { border-color: #FF8200;
+      background: radial-gradient(circle at 24px 50%, #FF8200 5.5px, transparent 6px) rgba(255, 130, 0, .12); }
+    #f1side.busy input.switch { opacity: .5; cursor: wait; pointer-events: none; }
     #f1side b { color: #fff; font-weight: 600; }
     #f1side .row > b { min-width: 3ch; text-align: right; }
     #f1side ul { list-style: none; margin: 0; padding: 0; }
     #f1side li { display: flex; align-items: center; gap: 8px; margin: 5px 0; }
     #f1side li b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #f1side li.joined b::after { content: ' · joined'; color: #4de0e0; font-weight: 400; }
+    /* A network takes two lines: how strong, its name and its button, then what it takes to join. */
+    #f1nets li { flex-wrap: wrap; row-gap: 1px; margin: 8px 0; }
+    #f1nets li > span:last-child { flex: 0 0 100%; }
+    #f1nets li.joined > span:last-child::before { content: 'joined · '; color: #4de0e0; }
+    #f1side .bars { display: flex; align-items: flex-end; gap: 2px; height: 12px; }
+    #f1side .bars i { width: 3px; border-radius: 1px; background: #3A404A; }
+    #f1side .bars i.lit { background: #fff; }
+    #f1side li.joined .bars i.lit { background: #4de0e0; }
     #f1side code { font: 12px ui-monospace, monospace; color: #C9CED6; user-select: all; }
     #f1side pre { margin: 6px 0 0; padding: 8px; max-height: 200px; overflow: auto; background: #14171C;
                   border-radius: 6px; font: 11px/1.4 ui-monospace, monospace; color: #C9CED6;
@@ -224,6 +238,11 @@
     s.addEventListener('change', () => onset(s.value));
     return s;
   };
+  const toggle = (text, onset) => {
+    const s = el('input', { type: 'checkbox', className: 'switch', ariaLabel: text });
+    s.addEventListener('change', () => onset(s.checked));
+    return s;
+  };
   const row = (text, ...kids) => el('div', { className: 'row' }, el('span', { textContent: text }), ...kids);
   const slider = (text, onset) => {
     const input = el('input', { type: 'range', min: 0, max: 100, ariaLabel: text });
@@ -325,10 +344,30 @@
   const operator = el('input', { type: 'text', maxLength: 24, ariaLabel: 'Operator' });
   operator.addEventListener('change', () => act('modem', '--operator=' + operator.value.trim()));
   const tech = choice([['5gnr', '5G'], ['lte', 'LTE']], v => act('modem', '--tech', v));
-  modem.append(signal, row('Operator', operator), row('Network', tech));
+  // The M.2 slot's radio switch and the SIM selector, both also on the device's own modem page.
+  const radio = toggle('Radio', on => act('modem', '--radio', on ? 'on' : 'off'));
+  const radioText = el('span', { className: 'wide' });
+  const RESTARTS = 'The modem restarts to read the other card: about 8 s.';
+  const card = choice([['physical', 'Physical'], ['esim', 'eSIM']], async v => {
+    if (!await act('modem', '--card', v)) {
+      card.value = state.card;
+      return;
+    }
+    note.textContent = RESTARTS;
+    setTimeout(() => { if (note.textContent === RESTARTS) note.textContent = ''; }, 8000);
+  });
+  modem.append(signal, row('Operator', operator), row('Network', tech), row('Radio', radio, radioText),
+               row('SIM card', card));
 
   const wifi = section('Wi-Fi networks around it');
-  const networks = el('ul');
+  const networks = el('ul', { id: 'f1nets' });
+  // Four bars, counted as flipctl counts its own: any signal at all lights one.
+  // Not called `bars`: `show()` has a local of that name for the power meter.
+  const strength = percent => {
+    const lit = Math.ceil((percent || 0) * 4 / 100);
+    return el('span', { className: 'bars', title: percent == null ? 'Not heard in the last scan' : `Signal ${percent}%` },
+              ...[1, 2, 3, 4].map(i => el('i', { className: i <= lit ? 'lit' : '', style: `height: ${i * 25}%` })));
+  };
   const seconds = el('input', { type: 'number', min: 1, max: 120, value: 15, ariaLabel: 'Seconds to record' });
   const record = button('Download .pcap', () => {
     const n = Math.min(120, Math.max(1, Number(seconds.value) || 15));
@@ -583,15 +622,26 @@
       if (document.activeElement !== signal.input) signal.value.textContent = state.signal;
       sync(operator, state.operator);
       sync(tech, state.tech);
+      // No request is on its way when this runs, so the switch can simply follow the guest.
+      radio.checked = state.radio;
+      radioText.textContent = state.radio ? 'On' : 'Off';
+      sync(card, state.card);
     }
     wifi.hidden = !has('wifi');
     // Rebuilt only when it changed, so a password being selected stays selected.
     const list = JSON.stringify([state.networks, state.ssid]);
     if (list !== listed) {
       listed = list;
-      networks.replaceChildren(...(state.networks || []).map(n =>
-        el('li', { className: n.ssid === state.ssid ? 'joined' : '' }, el('b', { textContent: n.ssid }),
-           n.password ? el('code', { textContent: n.password, title: 'Password' }) : 'open')));
+      networks.replaceChildren(...(state.networks || []).map(n => {
+        const joined = n.ssid === state.ssid;
+        const how = n.password ? [n.security ? n.security + ' · ' : '', el('code', { textContent: n.password, title: 'Password' })]
+          : ['open'];
+        return el('li', { className: joined ? 'joined' : '' }, strength(n.signal), el('b', { textContent: n.ssid, title: n.ssid }),
+                  joined ? button('Leave', () => act('wifi', 'leave'))
+                    : button('Join', () => job(`Joining ${n.ssid}.`, () =>
+                      post('f1emu/do', { args: ['wifi', 'join', n.ssid, ...(n.password ? [n.password] : [])] }))),
+                  el('span', {}, ...how));
+      }));
     }
     laptops.hidden = !on;
     const address = port => (state.laptops || {})[port] || 'waiting for an address';
