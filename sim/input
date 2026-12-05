@@ -271,7 +271,7 @@ class Board:
             return self.say(f"jack: {self.plug} on {self.headset.name} ({self.headset.node})")
         if command == "jack" and len(args) == 2 and args[0] == "press" and args[1] in HEADSET_KEYS:
             if self.plug != "headset":
-                raise Refused("the keys are a headset's; `jack headset` plugs one in")
+                raise Refused("the keys are a headset's; plug one in first (`f1emu sim jack headset`)")
             said = self.say(f"jack press {args[1]} on {self.headset.name} ({self.headset.node})")
             self.headset.send((EV_KEY, HEADSET_KEYS[args[1]], 1))
             time.sleep(opts["hold"])
