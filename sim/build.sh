@@ -27,8 +27,10 @@ cp "/boot/config-$REL" .config
 # drive of `--nvme` sit; it only adds a module. MMC_SDHCI_PCI must stay off: it selects
 # MMC_SDHCI_IO_ACCESSORS, which changes a structure of the SDHCI core built into the
 # running kernel (see f1emu_sdhci.c, which is used instead).
+# BT_HCIVHCI is /dev/vhci, the kernel's end of a Bluetooth controller that a program
+# plays (sim/btcontroller); it only adds a module too.
 scripts/config -m MAC80211_HWSIM -m TEST_POWER -m WWAN_HWSIM -m VETH -m DRM_VIRTIO_GPU -m VIRTIO_INPUT -m USB_DUMMY_HCD \
-  -m PCI_HOST_GENERIC
+  -m PCI_HOST_GENERIC -m BT_HCIVHCI
 make olddefconfig >/dev/null
 # The tarball has no git history, so the -g<commit> suffix has to be given back.
 make -j"$(nproc)" LOCALVERSION="-g$SHA" modules_prepare >/dev/null
@@ -37,7 +39,7 @@ make -j"$(nproc)" LOCALVERSION="-g$SHA" modules_prepare >/dev/null
 # symbols exist in the running kernel, so missing ones are only warnings here.
 MODULES="drivers/net/wireless/virtual/mac80211_hwsim.ko drivers/power/supply/test_power.ko drivers/net/wwan/wwan_hwsim.ko
   drivers/net/veth.ko drivers/gpu/drm/virtio/virtio-gpu.ko drivers/virtio/virtio_dma_buf.ko drivers/virtio/virtio_input.ko
-  drivers/usb/gadget/udc/dummy_hcd.ko drivers/pci/controller/pci-host-generic.ko"
+  drivers/usb/gadget/udc/dummy_hcd.ko drivers/pci/controller/pci-host-generic.ko drivers/bluetooth/hci_vhci.ko"
 make -j"$(nproc)" LOCALVERSION="-g$SHA" KBUILD_MODPOST_WARN=1 $MODULES 2>&1 | grep -v 'modpost' || true
 cp $MODULES /root/out/
 # The project's own modules (f1emu_*.c, copied in beside this script), against the same
