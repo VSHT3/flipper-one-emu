@@ -104,9 +104,6 @@
     #f1side .bars i.lit { background: #fff; }
     #f1side li.joined .bars i.lit { background: #4de0e0; }
     #f1side code { font: 12px ui-monospace, monospace; color: #C9CED6; user-select: all; }
-    #f1side pre { margin: 6px 0 0; padding: 8px; max-height: 200px; overflow: auto; background: #14171C;
-                  border-radius: 6px; font: 11px/1.4 ui-monospace, monospace; color: #C9CED6;
-                  white-space: pre-wrap; word-break: break-all; }
     #f1note { margin: 10px 0 0; color: #FFB25C; }
     #f1note:empty { display: none; }
     #f1fold { position: fixed; top: 58px; right: 12px; z-index: 9; background: #1A1E24; }
