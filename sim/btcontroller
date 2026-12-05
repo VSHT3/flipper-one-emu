@@ -11,9 +11,9 @@ bring the adapter up, scan, be visible and advertise.
 Around it are three devices that exist only here: a keyboard and a heart rate
 strap that advertise (Low Energy), and headphones that answer an inquiry
 (BR/EDR). A scan finds them. None of them can be connected to: the keyboard
-and the strap fail the attempt after a second, as a device that has just gone
-out of range does, and the headphones do not answer the page. Nothing connects
-to the Flipper either, so what it advertises is only noted.
+and the strap say so in what they advertise, and the headphones do not answer
+the page. Nothing connects to the Flipper either, so what it advertises is
+only noted.
 
 What the host has the radio doing is kept in /run/f1emu/bluetooth, which
 `f1emu sim status` reads. The adapter is there for as long as this runs.

@@ -1695,7 +1695,7 @@ STORAGE_MODULES = ("pci-host-generic", "f1emu_sdhci")
 # The simulators' place in the guest. A tmpfs of its own: /run is mounted noexec, and the
 # modem stand-ins have to be executable.
 SIM_MOUNT = "mountpoint -q /run/f1emu || { mkdir -p /run/f1emu && mount -t tmpfs -o exec,mode=755 tmpfs /run/f1emu; }"
-SIM_DEFAULT = ("wifi", "battery", "modem")
+SIM_DEFAULT = ("wifi", "battery", "modem", "bluetooth")
 USB_STATES = {
     # What is in USB-C1: (mains, usb, battery status, battery current in µA; negative drains).
     # The pack is two cells, 7.7 V nominal. Idle draw is the 0.96 W Flipper measured.
@@ -1946,22 +1946,23 @@ def sim_on(inst, kinds):
         # in the order of the list, so it is put at its head.
         steps.insert(0, "{ ! systemctl -q is-active router-lan-bridge 2>/dev/null || "
                         "nft list table ip nm-shared-br-lan >/dev/null 2>&1 || systemctl restart router-lan-bridge; }")
-    if "bluetooth" in kinds and "btcontroller-runs" not in loaded:
-        # The adapter is there for as long as a program holds /dev/vhci and answers as
-        # its radio (sim/btcontroller). udev starts bluetoothd for a first adapter, and
-        # bluetoothd switches it on; that is waited for, so that the next command finds
-        # it on, but an adapter the OS keeps off is not an error. flipctl reads
-        # Bluetooth when asked, so it is not started again.
-        steps.append("{ modprobe bluetooth && { lsmod | grep -q '^hci_vhci' || insmod /run/f1emu/hci_vhci.ko; } && "
-                     "rm -f /run/f1emu/bluetooth && (setsid /run/f1emu/btcontroller >/run/f1emu/btcontroller.log 2>&1 &) && "
-                     "for i in $(seq 40); do hciconfig 2>/dev/null | grep -q 'UP RUNNING' && break; sleep 0.25; done; "
-                     "[ -e /run/f1emu/bluetooth ] || { echo 'the Bluetooth controller did not start:'; "
-                     "cat /run/f1emu/btcontroller.log; false; }; }")
     if "laptop" in kinds:
         steps.append("{ ip netns list | grep -q '^laptop' || sh /run/f1emu/laptop.sh up; }")
     if restart:
         # flipctl looks for hardware when it starts.
         steps.append("systemctl restart flipctl")
+    if "bluetooth" in kinds and "btcontroller-runs" not in loaded:
+        # The adapter is there for as long as a program holds /dev/vhci and answers as
+        # its radio (sim/btcontroller). udev starts bluetoothd for a first adapter, and
+        # bluetoothd switches it on; that is waited for, so that the next command finds
+        # it on, but an adapter the OS keeps off is not an error. flipctl reads
+        # Bluetooth when asked and needs no restart for it. Last, so that the rest is
+        # on and flipctl running again if this fails.
+        steps.append("{ modprobe bluetooth && { lsmod | grep -q '^hci_vhci' || insmod /run/f1emu/hci_vhci.ko; } && "
+                     "rm -f /run/f1emu/bluetooth && (setsid /run/f1emu/btcontroller >/run/f1emu/btcontroller.log 2>&1 &) && "
+                     "for i in $(seq 40); do hciconfig 2>/dev/null | grep -q 'UP RUNNING' && break; sleep 0.25; done; "
+                     "[ -e /run/f1emu/bluetooth ] || { echo 'the Bluetooth controller did not start:'; "
+                     "cat /run/f1emu/btcontroller.log; false; }; }")
     if steps:
         done = inst.ssh("{ " + " && ".join(steps) + "; } 2>&1", root=True, timeout=180, check=False)
         if done.returncode:
@@ -3266,7 +3267,7 @@ def main():
     s.add_argument("--no-network", action="store_true", help="cut the guest off from the internet")
     s.add_argument("--no-audio", action="store_true", help="do not connect the guest's sound to this PC")
     s.add_argument("--mic", action="store_true", help="also give the guest this PC's microphone")
-    s.add_argument("--sim", metavar="KINDS", help="pretend hardware to load: all, or a comma list of wifi,battery,modem")
+    s.add_argument("--sim", metavar="KINDS", help="pretend hardware to load: all, or a comma list of wifi,battery,modem,bluetooth")
     s.add_argument("--no-sim", action="store_true", help="ignore the `sim` setting of the config file")
     s.add_argument("--video", action="store_true", help="turn the video output on; it is shown in the remote view")
     s.add_argument("--disk-size", metavar="SIZE", help="grow the disk when creating the instance, e.g. 16G")
@@ -3346,7 +3347,7 @@ def main():
     s = add("sim", cmd_sim, "pretend hardware: Wi-Fi networks, battery, USB-C cable, a device in USB-A, 5G modem, "
             "a laptop on ETH1, Bluetooth, the GPIO port, captures")
     s.add_argument("action", choices=("on", "battery", "usb", "usba", "modem", "laptop", "wifi", "gpio", "pcap", "status"))
-    s.add_argument("values", nargs="*", help="on: wifi battery modem laptop bluetooth video (default: the first three); "
+    s.add_argument("values", nargs="*", help="on: wifi battery modem bluetooth laptop video (default: the first four); "
                    "battery: level 0-100; usb: none, charger, device or laptop; "
                    "usba: none, stick, serial or keyboard [TEXT to type]; laptop: on, off or run COMMAND; "
                    "wifi: nothing (the networks in range), join NAME [PASSWORD] or leave; "
