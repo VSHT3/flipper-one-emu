@@ -123,10 +123,10 @@ the order it would be noticed. The ideas are untried unless they say so.
 - Profiles: Minimal is the one used. Router was looked at as far as its
   uplink and LAN bridge; Desktop, TV-Media-Box and No-Graphics hardly at
   all.
-- USB host ports (USB-A, USB-C2): nothing can be plugged in. `dummy_hcd`
-  takes `num=` for more ports than the one used as USB-C1; a second one
-  with a gadget made here (a flash drive, a serial adapter, a keyboard)
-  would be a pretend device in USB-A. Real devices: the USB/IP entry above.
+- USB host ports: USB-A takes a pretend flash drive, serial adapter or
+  keyboard (`sim usba`); USB-C2 nothing. Not looked at: what flipctl's Disk
+  Info and the apps make of them, typing with the pretend keyboard, the
+  page. Real devices: the USB/IP entry above.
 - USB Power Delivery and the Type-C port's state: the OS reads them from
   the MCU (UCSI). The battery simulator sets watts directly. Comes with the
   MCU, whose emulator has a model of the PD controller.
@@ -143,9 +143,10 @@ the order it would be noticed. The ideas are untried unless they say so.
 - Bluetooth: none. The kernel's virtual controller (`hci_vhci`, if it can
   be built as a module like the others) with BlueZ's emulator behind it
   would give the OS an adapter and pretend devices around it.
-- Wi-Fi as on the device: 6 GHz networks and monitor mode around the
-  simulated card were not tried; the apps that need the real chip are the
-  entry above.
+- Wi-Fi as on the device: monitor mode on the simulated card did not
+  capture 2.4 and 5 GHz frames when tried (6 GHz did); unfinished. The 5
+  and 6 GHz networks were joined from the command line only. The apps that
+  need the real chip are the entry above.
 - Video: HDMI and DisplayPort are one QEMU screen with no GPU behind it;
   no CEC, no 4K timing, no hot-plug as the OS would see it on a cable. The
   NPU has nothing to stand in for it.

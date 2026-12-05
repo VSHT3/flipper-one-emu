@@ -83,6 +83,7 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 | `sim modem --signal N --operator NAME --tech lte\|5gnr --radio on\|off --card physical\|esim` | Set what the 5G modem reports, its radio switch and which SIM it is on |
 | `sim wifi`, `sim wifi join NAME [PASSWORD]`, `sim wifi leave` | The networks the Flipper hears; join or leave one as its own Wi-Fi page would |
 | `sim gpio [LINE 0\|1]` | List the GPIO port's lines, or put a level on one from outside |
+| `sim usba none\|stick\|serial\|keyboard [TEXT]` | Plug a pretend flash drive, serial adapter or keyboard into USB-A |
 | `sim laptop on\|off\|run CMD` | A pretend laptop on ETH1 that gets its internet from the Flipper |
 | `sim pcap FILE [--seconds N]` | Capture the simulated Wi-Fi air, WPA2 handshakes included |
 | `press KEY...` | Press device buttons; `--hold SECONDS` for a long press, `--down` / `--up` to keep a key held |
@@ -173,9 +174,13 @@ minutes, once.
   lists do not scroll with it. Hosted apps open the pad themselves (the USB
   keyboard app moved the laptop's pointer with it). Tried on build 2511
   only. No haptic motor, and the finger's pressure value is a guess.
-- **Wi-Fi:** a virtual Wi-Fi card (`mac80211_hwsim`) and three access points
-  around it: `Flipper Lab` (WPA2, password `flipperone`, strong), `Coffee
-  Shop Free WiFi` (open, medium) and `HomeNet` (WPA2, weak). Scanning and
+- **Wi-Fi:** a virtual Wi-Fi card (`mac80211_hwsim`) and five access points
+  around it: `Flipper Lab` (2.4 GHz, WPA2, password `flipperone`, strong),
+  `Flipper Lab 6E` (6 GHz, WPA3, same password), `Coffee Shop Free WiFi`
+  (open, medium), `HomeNet` (WPA2, weak) and `HomeNet 5G` (5 GHz). The
+  networks have no internet behind them. Joining the 2.4, 5 and 6 GHz ones
+  with `sim wifi join` was tried on build 2511; from the device's own menu
+  only 2.4 GHz was. Monitor mode on the card was not got working. Scanning and
   connecting work as on a real card, from the device's own menu too. A
   pretend phone rejoins `Flipper Lab` every 40 seconds, so a capture always
   has a handshake in it. `f1emu sim wifi` lists the networks the Flipper
@@ -195,7 +200,13 @@ minutes, once.
   why; the next start has a fresh battery at 50%. Still wrong, because
   `test_power` cannot be told otherwise: the time left (always one hour),
   the capacity in Ah (0), no cycle count, and no power flow number on the
-  idle screen. `sim usb laptop` plugs in a computer over
+  idle screen. `sim usba stick`, `serial` or `keyboard` plugs a pretend
+  device into USB-A (a second loopback port): a 64 MB FAT32 flash drive
+  `/dev/sda1` that the OS does not mount by itself, a serial adapter
+  `/dev/ttyACM0` whose output comes back as input, or a keyboard that
+  `sim usba keyboard TEXT` types on. Seen on build 2511 that each appears
+  in the guest and goes with `sim usba none`; what flipctl and the apps do
+  with them was not looked at. `sim usb laptop` plugs in a computer over
   the kernel's loopback USB port (`dummy_hcd`): the OS puts its real USB
   gadget on it, network link (`flipusb0`), serial console and MTP, and gives
   the laptop its address, as it does on the real device. Sharing the
