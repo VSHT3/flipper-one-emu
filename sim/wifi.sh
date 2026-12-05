@@ -114,16 +114,18 @@ phy=$(basename "$(readlink /sys/class/net/wlan4/phy80211)")
 ip netns add f1phone
 iw phy "$phy" set netns name f1phone
 mkdir -p $D/phone
-printf 'ctrl_interface=%s/phone\nnetwork={\n ssid="Flipper Lab"\n psk="flipperone"\n}\n' $D > $D/phone.conf
+net="Flipper Lab" pass=flipperone
 if [ -n "$own" ]; then
   # A router is there for its clients: the phone joins the Flipper's own network instead.
   psk=$(nmcli -s -g 802-11-wireless-security.psk connection show "$(nmcli -g GENERAL.CONNECTION device show wlan0)") || psk=
-  [ -z "$psk" ] || printf 'network={\n ssid="%s"\n psk="%s"\n priority=5\n}\n' "$own" "$psk" >> $D/phone.conf
+  [ -z "$psk" ] || { net=$own; pass=$psk; }
 fi
+printf 'ctrl_interface=%s/phone\nnetwork={\n ssid="%s"\n psk="%s"\n}\n' $D "$net" "$pass" > $D/phone.conf
 ip netns exec f1phone wpa_supplicant -B -i wlan4 -c $D/phone.conf -P $D/phone.pid >/dev/null
 ip netns exec f1phone ip addr add 10.77.1.200/24 dev wlan4
-if [ -n "$own" ]; then
-  # It asks the Flipper for an address, and has its internet through it.
+if [ "$net" != "Flipper Lab" ]; then
+  # It asks the Flipper for an address, again every few seconds until it has joined and
+  # got one, and has its internet through it.
   cat > $D/phone-dhcp.sh <<'S'
 #!/bin/sh
 case "$1" in bound|renew)
@@ -133,7 +135,7 @@ case "$1" in bound|renew)
 esac
 S
   chmod +x $D/phone-dhcp.sh
-  ip netns exec f1phone busybox udhcpc -i wlan4 -b -p $D/phone-dhcp.pid -s $D/phone-dhcp.sh >/dev/null 2>&1 || true
+  ip netns exec f1phone busybox udhcpc -i wlan4 -b -t 2 -T 2 -A 2 -p $D/phone-dhcp.pid -s $D/phone-dhcp.sh >/dev/null 2>&1 || true
 fi
 setsid sh -c "while sleep 40; do ip netns exec f1phone wpa_cli -p $D/phone -i wlan4 reassociate; ip netns exec f1phone ping -c 3 -W 1 10.77.1.1; done" >/dev/null 2>&1 &
 # The tap that sees every frame of the simulated air.
