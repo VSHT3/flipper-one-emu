@@ -315,6 +315,34 @@
     return ok;
   }
   const act = (...args) => job('', () => post('f1emu/do', { args }));
+
+  // The touchpad, on the photo. A drag is sent when it ends, as one straight stroke that
+  // takes as long as it took here: every request is a command run in the guest, too slow
+  // to follow a finger. A click is a tap.
+  const pad = el('div', { title: 'Touchpad: drag across it' });
+  pad.style.cssText = 'position:absolute;z-index:4;left:16.46%;top:42.4%;width:13.43%;height:17.96%;' +
+                      'border-radius:48%/50%;cursor:crosshair;touch-action:none';
+  wrap.appendChild(pad);
+  const onPad = e => {
+    const box = pad.getBoundingClientRect();
+    const at = (v, from, size, most) => Math.round(Math.min(1, Math.max(0, (v - from) / size)) * most);
+    return [at(e.clientX, box.left, box.width, 1024), at(e.clientY, box.top, box.height, 800)];
+  };
+  let stroke = null;
+  pad.addEventListener('pointerdown', e => {
+    stroke = { from: onPad(e), at: performance.now() };
+    pad.setPointerCapture(e.pointerId);
+  });
+  pad.addEventListener('pointerup', e => {
+    if (!stroke) return;
+    const to = onPad(e);
+    const seconds = Math.min(3, Math.max(.05, (performance.now() - stroke.at) / 1000)).toFixed(2);
+    const gesture = Math.hypot(to[0] - stroke.from[0], to[1] - stroke.from[1]) < 16
+      ? ['tap', ...to] : ['swipe', ...stroke.from, ...to, '--seconds', seconds];
+    stroke = null;
+    post('f1emu/do', { args: ['touch', ...gesture.map(String)] })
+      .then(() => { note.textContent = ''; }, err => { note.textContent = err.message; });
+  });
   const save = async (url, name) => {
     const res = await fetch(url, { cache: 'no-store' }).catch(() => { throw new Error('The emulator did not answer.'); });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).said || 'The emulator refused.');

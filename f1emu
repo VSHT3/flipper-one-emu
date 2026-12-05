@@ -1125,13 +1125,16 @@ def press(inst, keys, hold=0.08, gap=0.15, act="press"):
             return "input device"
         if code == 1:
             raise Fail(said)
-    for key in keys:
-        if act != "up":
-            http(inst.url("input"), {"key": key, "down": True})
-            time.sleep(hold if act == "press" else 0)
-        if act != "down":
-            http(inst.url("input"), {"key": key, "down": False})
-            time.sleep(gap if act == "press" else 0)
+    try:
+        for key in keys:
+            if act != "up":
+                http(inst.url("input"), {"key": key, "down": True})
+                time.sleep(hold if act == "press" else 0)
+            if act != "down":
+                http(inst.url("input"), {"key": key, "down": False})
+                time.sleep(gap if act == "press" else 0)
+    except OSError as e:
+        raise Fail(f"flipctl did not take the keys ({e}); is it running? `f1emu ssh --root -- systemctl status flipctl`") from e
     return "remote view"
 
 
@@ -2267,6 +2270,8 @@ def cmd_viewer(a):
                 done = subprocess.run(me + ["snapshot", *named, *args[1:]], capture_output=True, text=True, timeout=700)
         elif args[0] in VIEW_ACTIONS:
             done = subprocess.run(me + ["sim", *named, *args], capture_output=True, text=True, timeout=3700)
+        elif args[0] == "touch":
+            done = subprocess.run(me + ["touch", *named, *args[1:]], capture_output=True, text=True, timeout=120)
         else:
             raise ValueError
         with lock:

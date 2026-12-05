@@ -185,7 +185,12 @@ class Board:
         for word in words[1:]:
             name, given, value = word.partition("=")
             if given and name in opts:
-                opts[name] = number(value, 0, 60)
+                try:
+                    opts[name] = float(value)
+                except ValueError:
+                    opts[name] = -1
+                if not 0 <= opts[name] <= 60:
+                    raise Refused(f"{name} is a number of seconds from 0 to 60, not '{value}'")
             else:
                 args.append(word)
         command = words[0] if words else ""
@@ -209,21 +214,24 @@ class Board:
                     time.sleep(opts["gap"])
             return said
         if command in ("swipe", "tap", "move"):
-            if command == "swipe" and args and args[0] in DIRECTIONS:
-                if len(args) > 2:
-                    raise Refused("swipe takes a direction and a distance, or X1 Y1 X2 Y2")
-                dx, dy = DIRECTIONS[args[0]]
-                far = number(args[1], 1, PAD_W if dx else PAD_H) if len(args) > 1 else 400
-                # Across the middle of the pad, so the longest stroke fits.
-                points = [round(PAD_W / 2 - dx * far / 2), round(PAD_H / 2 - dy * far / 2),
-                          round(PAD_W / 2 + dx * far / 2), round(PAD_H / 2 + dy * far / 2)]
-            elif command == "tap" and not args:
-                points = [PAD_W // 2, PAD_H // 2]
-            else:
-                points = [round(number(value, 0, PAD_H if at % 2 else PAD_W)) for at, value in enumerate(args)]
-                if len(points) != (4 if command == "swipe" else 2):
-                    raise Refused(f"{command} takes {'X1 Y1 X2 Y2' if command == 'swipe' else 'X Y'}: "
-                                  f"X from 0 to {PAD_W}, Y from 0 to {PAD_H}")
+            takes = {"swipe": "up, down, left or right and how far, or X1 Y1 X2 Y2", "tap": "nothing or X Y", "move": "X Y"}
+            try:
+                if command == "swipe" and args and args[0] in DIRECTIONS:
+                    dx, dy = DIRECTIONS[args[0]]
+                    far, = map(float, args[1:] or [400])
+                    # Across the middle of the pad, so the longest stroke fits.
+                    points = [round(PAD_W / 2 - dx * far / 2), round(PAD_H / 2 - dy * far / 2),
+                              round(PAD_W / 2 + dx * far / 2), round(PAD_H / 2 + dy * far / 2)]
+                elif command == "tap" and not args:
+                    points = [PAD_W // 2, PAD_H // 2]
+                else:
+                    points = [round(float(value)) for value in args]
+                    if len(points) != (4 if command == "swipe" else 2):
+                        raise ValueError
+                if not all(0 <= value <= (PAD_H if at % 2 else PAD_W) for at, value in enumerate(points)):
+                    raise ValueError
+            except (ValueError, OverflowError):
+                raise Refused(f"{command} takes {takes[command]}; X runs from 0 to {PAD_W}, Y from 0 to {PAD_H}") from None
             said = self.say(f"{command} {' '.join(map(str, points))} on {self.pad.name} ({self.pad.node}), "
                             f"read by {self.read_by(self.pad)}")
             if command == "swipe":
@@ -249,16 +257,6 @@ class Board:
         raise Refused("commands: press, down, up, swipe, tap, move, lift, status")
 
 
-def number(text, least, most):
-    try:
-        value = float(text)
-    except ValueError:
-        value = None
-    if value is None or not least <= value <= most:
-        raise Refused(f"'{text}' is not a number from {least} to {most}")
-    return value
-
-
 def serve():
     board = Board()
     if os.path.exists(SOCKET):
@@ -270,21 +268,20 @@ def serve():
     print(f"{board.buttons.name} is {board.buttons.node}, {board.pad.name} is {board.pad.node}", flush=True)
     while True:
         conn, _ = server.accept()
-        with conn, conn.makefile("rw") as stream:
-            words = stream.readline().split()
-            try:
-                code, said = 0, board.run(words)
-            except Refused as e:
-                code, said = e.code, str(e)
-            except OSError as e:
-                code, said = 1, f"the device refused it: {e}"
-            if code:
-                print(f"refused `{' '.join(words)}`: {said}", flush=True)
-            try:
+        try:
+            with conn, conn.makefile("rw") as stream:
+                words = stream.readline().split()
+                try:
+                    code, said = 0, board.run(words)
+                except Refused as e:
+                    code, said = e.code, str(e)
+                except OSError as e:
+                    code, said = 1, f"the device refused it: {e}"
+                if code:
+                    print(f"refused `{' '.join(words)}`: {said}", flush=True)
                 stream.write(f"{code}\n{said}\n")
-                stream.flush()
-            except OSError:
-                pass        # whoever asked has gone; the keys were pressed all the same
+        except OSError:
+            pass        # whoever asked has gone; the keys were pressed all the same
 
 
 def ask(words):
