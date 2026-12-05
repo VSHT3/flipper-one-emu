@@ -1312,12 +1312,23 @@ def storage_on(inst, sd, nvme):
     inst.ssh(SIM_MOUNT, root=True)
     scp, target = inst.ssh_base("scp", root=True)
     run(scp + [*(modules / f"{m}.ko" for m in STORAGE_MODULES), f"{target}:/run/f1emu/"])
+    steps = ["insmod /run/f1emu/pci-host-generic.ko"]
+    if sd:
+        # QEMU's card erases a range by writing every block of it, one at a time, while the
+        # whole machine waits: mkfs, which discards first, took four minutes for a 4 GB card
+        # instead of six seconds, the guest stalling throughout. So the OS is told that this
+        # card does not take discards. By a udev rule, to hold for a card put in later too.
+        steps += ["mkdir -p /run/udev/rules.d",
+                  "echo 'ACTION!=\"remove\", KERNEL==\"mmcblk[0-9]\", ATTR{queue/discard_max_bytes}=\"0\"' "
+                  "> /run/udev/rules.d/99-f1emu-sd.rules",
+                  "udevadm control --reload", "insmod /run/f1emu/f1emu_sdhci.ko"]
+    if nvme:
+        steps.append("modprobe nvme")
     found = [(name, dev, size) for name, dev, size in (("microSD card", "mmcblk0", sd), ("M.2 SSD", "nvme0n1", nvme)) if size]
-    done = inst.ssh("{ insmod /run/f1emu/pci-host-generic.ko && "
-                    + ("insmod /run/f1emu/f1emu_sdhci.ko && " if sd else "") + ("modprobe nvme && " if nvme else "")
-                    + f"for dev in {' '.join(dev for _, dev, _ in found)}; do "
-                    "for i in $(seq 40); do [ -b /dev/$dev ] && continue 2; sleep 0.25; done; "
-                    "echo \"/dev/$dev did not appear\"; exit 1; done; } 2>&1", root=True, timeout=60, check=False)
+    steps += [f"for dev in {' '.join(dev for _, dev, _ in found)}; do "
+              "for i in $(seq 40); do [ -b /dev/$dev ] && continue 2; sleep 0.25; done; "
+              "echo \"/dev/$dev did not appear\"; exit 1; done", "udevadm settle --timeout=10"]
+    done = inst.ssh("{ " + " && ".join(steps) + "; } 2>&1", root=True, timeout=60, check=False)
     if done.returncode:
         raise Fail(done.stdout.strip()[-400:] or "the drivers did not load")
     say("; ".join(f"{name}: /dev/{dev}, {size / 2**30:g} GB" for name, dev, size in found))
