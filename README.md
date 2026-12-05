@@ -351,7 +351,12 @@ Modem pages with radio switch, SIM switch and antennas, status bar, USB
 Analyzer, USB Keyboard) and with `sim status`. In the page on 2511, in
 headless Brave: the Wi-Fi Join and Leave buttons, the modem's Radio switch
 and SIM card choice, and the lamps. Suspend was used from the command line;
-the page's Suspend button sends the same command and was not clicked.
+the page's Suspend button sends the same command and was not clicked. On
+build 2495 (December 2026, after a local build of the modules for its
+kernel): `--sim all` with a microSD card, the buttons through the input
+device, the jack, a flash drive in USB-A, both laptops and joining the
+6 GHz network all ran and showed in `sim status`; its screens were not
+looked at. Build 2494 was not started with any of this.
 
 LoRa and the other radios are not simulated: nothing in the OS shows them.
 The Wi-Fi Scanner and Radio Detector apps find no Wi-Fi here: they look for
