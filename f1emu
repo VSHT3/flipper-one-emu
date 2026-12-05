@@ -677,6 +677,14 @@ def qemu_command(inst, meta, entry, boot, opts):
            "-pidfile", str(inst.pid_file)]
     if opts["ephemeral"]:
         cmd.append("-snapshot")
+    # What is in the microSD slot and in the M.2 slot. Both hang on QEMU's PCI bus,
+    # which the OS sees only once `storage_on()` has given it the drivers.
+    if opts["sd"]:
+        cmd += ["-drive", f"if=none,file={inst.dir / 'sd.qcow2'},format=qcow2,id=sd0",
+                "-device", "sdhci-pci", "-device", "sd-card,drive=sd0"]
+    if opts["nvme"]:
+        cmd += ["-drive", f"if=none,file={inst.dir / 'nvme.qcow2'},format=qcow2,id=nvme0,discard=unmap",
+                "-device", "nvme,drive=nvme0,serial=f1emu"]
     # The stand-in for the HDMI port: a second screen, with a keyboard and a
     # pointer. Always there, as the port is, and dark until `video_on()` gives
     # the guest its drivers. The remote view shows it, so it needs no window.
@@ -850,6 +858,18 @@ def parse_size(text):
     return int(m.group(1)) << (30 if m.group(2) == "G" else 20)
 
 
+def storage_image(inst, kind, size):
+    """Make the file behind the microSD card (`sd`) or the M.2 drive (`nvme`), unless the instance has it already."""
+    file = inst.dir / f"{kind}.qcow2"
+    if not file.exists():
+        run(["qemu-img", "create", "-q", "-f", "qcow2", file, str(size)])
+        return
+    have = json.loads(run(["qemu-img", "info", "--output=json", file]).stdout)["virtual-size"]
+    if have != size:
+        raise Fail(f"instance '{inst.name}' already has a {'card' if kind == 'sd' else 'drive'} of {have >> 20} M; "
+                   f"start it with --{kind} {have >> 20}M, or delete {file} first to get an empty one")
+
+
 # ---------- commands ----------
 
 def cmd_start(a):
@@ -892,6 +912,12 @@ def cmd_start(a):
         grown = bool(size)
     elif a.disk_size:
         raise Fail("--disk-size only applies when the instance is created; run `f1emu reset` first")
+    # The card and the M.2 drive are files beside the disk: empty when first asked
+    # for and kept from then on, so a later start with the option finds what the OS wrote.
+    sd, nvme = (parse_size(asked) if asked else None for asked in (a.sd, a.nvme))
+    for kind, size in (("sd", sd), ("nvme", nvme)):
+        if size:
+            storage_image(inst, kind, size)
     taken = {p for other in all_instances() if other.name != inst.name and other.running()
              for p in (other.state["port"], other.state["ssh_port"], other.state.get("guest_port"))}
     listen = a.listen or conf["listen"]
@@ -902,7 +928,7 @@ def cmd_start(a):
         "guest_port": free_port("127.0.0.1", port + 10000 if port < 55000 else 18899, taken | {port, ssh_port}),
         "memory": a.memory or conf["memory"], "cpus": a.cpus or conf["cpus"],
         "append": a.append or "", "forward": a.forward, "network": not a.no_network,
-        "ephemeral": a.ephemeral, "display": a.display, "qemu_arg": a.qemu_arg,
+        "ephemeral": a.ephemeral, "display": a.display, "qemu_arg": a.qemu_arg, "sd": sd, "nvme": nvme,
     }
     # A suspended state is the memory of one particular machine: it comes back
     # only into the same one, under the same QEMU. Anything asked for that would
@@ -911,7 +937,9 @@ def cmd_start(a):
     if resume:
         other = [flag for flag, given in (("--memory", a.memory), ("--cpus", a.cpus), ("--append", a.append),
                                           ("--qemu-arg", a.qemu_arg), ("--kernel", a.kernel), ("--ephemeral", a.ephemeral),
-                                          ("--no-network", a.no_network), ("--profile", profile != state["profile"])) if given]
+                                          ("--no-network", a.no_network), ("--profile", profile != state["profile"]),
+                                          ("--sd", sd and sd != state["machine"].get("sd")),
+                                          ("--nvme", nvme and nvme != state["machine"].get("nvme"))) if given]
         if other or state["suspended"] != qemu_version():
             say("Not resuming the suspended state: " + (f"{', '.join(other)} asks for another machine" if other
                                                        else "QEMU has changed since") + "; starting afresh")
@@ -922,7 +950,7 @@ def cmd_start(a):
     inst.save(build=meta["name"], variant=meta["variant"], profile=entry["profile"], kernel=entry["version"],
               port=opts["port"], ssh_port=opts["ssh_port"], guest_port=opts["guest_port"], listen=listen,
               ephemeral=a.ephemeral, start_args=public_args(a.start_args, a.password), ended=None,
-              machine={key: opts[key] for key in ("memory", "cpus", "append", "network", "qemu_arg")})
+              machine={key: opts[key] for key in ("memory", "cpus", "append", "network", "qemu_arg", "sd", "nvme")})
     cmd = qemu_command(inst, meta, entry, boot, opts)
     if a.print_command:
         print(" ".join(f"'{c}'" if " " in c else c for c in cmd))
@@ -971,6 +999,11 @@ def cmd_start(a):
             audio_on(inst, mic)
         except (Fail, subprocess.TimeoutExpired) as e:
             warn(f"no sound: {e}")
+    if (opts["sd"] or opts["nvme"]) and not resume:    # resumed, the drivers are as they were
+        try:
+            storage_on(inst, opts["sd"], opts["nvme"])
+        except (Fail, subprocess.TimeoutExpired) as e:
+            warn(f"the microSD card and the M.2 drive are not available: {e}")
     kinds = [] if a.no_sim else sim_kinds(a.sim.split(",")) if a.sim else sim_kinds(conf["sim"]) if conf["sim"] else []
     if resume and not a.sim:
         kinds = []      # whatever was loaded when it was suspended still is
@@ -1265,6 +1298,31 @@ def video_on(inst):
                                   "this profile has no desktop, so the screen stays dark until an app draws on it"))
 
 
+def storage_on(inst, sd, nvme):
+    """Let the OS see the card of `--sd` and the drive of `--nvme` (their sizes, or None).
+
+    QEMU's `virt` machine has no SD controller and no M.2 slot, so both are
+    devices on its PCI bus. The Flipper kernel has PCI, but neither the driver
+    of this host bridge nor one for an SD controller on PCI; they come with the
+    simulators' modules (`pci-host-generic`, and sim/f1emu_sdhci.c). The NVMe
+    driver is the image's own. The bus is found when its driver loads, which
+    like everything not in the image is after boot.
+    """
+    modules = sim_modules(inst)
+    inst.ssh(SIM_MOUNT, root=True)
+    scp, target = inst.ssh_base("scp", root=True)
+    run(scp + [*(modules / f"{m}.ko" for m in STORAGE_MODULES), f"{target}:/run/f1emu/"])
+    found = [(name, dev, size) for name, dev, size in (("microSD card", "mmcblk0", sd), ("M.2 SSD", "nvme0n1", nvme)) if size]
+    done = inst.ssh("{ insmod /run/f1emu/pci-host-generic.ko && "
+                    + ("insmod /run/f1emu/f1emu_sdhci.ko && " if sd else "") + ("modprobe nvme && " if nvme else "")
+                    + f"for dev in {' '.join(dev for _, dev, _ in found)}; do "
+                    "for i in $(seq 40); do [ -b /dev/$dev ] && continue 2; sleep 0.25; done; "
+                    "echo \"/dev/$dev did not appear\"; exit 1; done; } 2>&1", root=True, timeout=60, check=False)
+    if done.returncode:
+        raise Fail(done.stdout.strip()[-400:] or "the drivers did not load")
+    say("; ".join(f"{name}: /dev/{dev}, {size / 2**30:g} GB" for name, dev, size in found))
+
+
 def cmd_screenshot(a):
     inst = subject(a)
     inst.require_running()
@@ -1537,6 +1595,12 @@ VIDEO_MODULES = ("virtio_dma_buf", "virtio-gpu", "virtio_input")
 # loopback USB port, which is the cable between the Flipper's USB-C1 and the laptop of
 # `sim usb laptop`, and the USB-A port with the device of `sim usba` in it.
 OWN_MODULES = ("f1emu_sim", "dummy_hcd")
+# For the card of `start --sd` and the drive of `start --nvme`: the driver of QEMU's PCI
+# bus, and this project's driver for the SD controller on it (sim/f1emu_sdhci.c).
+STORAGE_MODULES = ("pci-host-generic", "f1emu_sdhci")
+# The simulators' place in the guest. A tmpfs of its own: /run is mounted noexec, and the
+# modem stand-ins have to be executable.
+SIM_MOUNT = "mountpoint -q /run/f1emu || { mkdir -p /run/f1emu && mount -t tmpfs -o exec,mode=755 tmpfs /run/f1emu; }"
 SIM_DEFAULT = ("wifi", "battery", "modem")
 USB_STATES = {
     # What is in USB-C1: (mains, usb, battery status, battery current in µA; negative drains).
@@ -1609,10 +1673,11 @@ SIM_ASSETS = "https://github.com/VSHT3/flipper-one-emu/releases/download/sim-mod
 def sim_asset(kernel):
     """The name of the published set of modules for a kernel, and the key that says what else they depend on.
 
-    Besides the kernel that is the build script and this project's own module:
-    when either changes, modules built before are not the ones wanted.
+    Besides the kernel that is the build script and this project's own modules:
+    when any of them changes, modules built before are not the ones wanted.
     """
-    key = hashlib.sha256(b"".join((SIM_DIR / name).read_bytes() for name in ("build.sh", "f1emu_sim.c"))).hexdigest()[:12]
+    key = hashlib.sha256(b"".join((SIM_DIR / name).read_bytes()
+                                  for name in ("build.sh", "f1emu_sim.c", "f1emu_sdhci.c"))).hexdigest()[:12]
     return f"sim-{kernel}-{key}.tar.gz", key
 
 
@@ -1628,7 +1693,7 @@ def sim_modules(inst):
     """
     state = inst.state
     out = BUILDS / f"{state['build']}-{state['variant']}" / "sim" / state["kernel"]
-    wanted = [f"{m}.ko" for m in (*SIM_MODULES.values(), *VIDEO_MODULES, *OWN_MODULES)]
+    wanted = [f"{m}.ko" for m in (*SIM_MODULES.values(), *VIDEO_MODULES, *OWN_MODULES, *STORAGE_MODULES)]
     asset, key = sim_asset(state["kernel"])
     stamp = out / "key"
     if stamp.exists() and stamp.read_text() == key and all((out / m).exists() for m in wanted):
@@ -1656,7 +1721,7 @@ def sim_modules(inst):
                   "--profile", state["profile"], "--kernel", state["kernel"], "--ephemeral", "--disk-size", "16G",
                   "--open", "none", "--no-audio", "--no-sim", "-m", "8192", "-c", str(min(16, os.cpu_count() or 1))])
         scp, target = builder.ssh_base("scp", root=True)
-        run(scp + [SIM_DIR / "build.sh", SIM_DIR / "f1emu_sim.c", f"{target}:/root/"])
+        run(scp + [SIM_DIR / "build.sh", SIM_DIR / "f1emu_sim.c", SIM_DIR / "f1emu_sdhci.c", f"{target}:/root/"])
         built = builder.ssh("bash /root/build.sh 2>&1", root=True, timeout=3600, check=False)
         if built.returncode:
             raise Fail("the simulators did not build:\n" + built.stdout[-1500:])
@@ -1711,8 +1776,7 @@ def sim_on(inst, kinds):
         if not kinds:
             return
     modules = sim_modules(inst)
-    inst.ssh("mountpoint -q /run/f1emu || { mkdir -p /run/f1emu && mount -t tmpfs -o exec,mode=755 tmpfs /run/f1emu; }; "
-             "mkdir -p /run/f1emu/bin /run/f1emu/modem /run/f1emu/shims", root=True)
+    inst.ssh(SIM_MOUNT + "; mkdir -p /run/f1emu/bin /run/f1emu/modem /run/f1emu/shims", root=True)
     scp, target = inst.ssh_base("scp", root=True)
     run(scp + [*(modules / f"{m}.ko" for m in (*SIM_MODULES.values(), *OWN_MODULES)),
                *(SIM_DIR / f"{name}.sh" for name in ("wifi", "laptop", "usbpc", "usba", "battery", "cell")),
@@ -3065,6 +3129,10 @@ def main():
     s.add_argument("--no-sim", action="store_true", help="ignore the `sim` setting of the config file")
     s.add_argument("--video", action="store_true", help="turn the video output on; it is shown in the remote view")
     s.add_argument("--disk-size", metavar="SIZE", help="grow the disk when creating the instance, e.g. 16G")
+    s.add_argument("--sd", metavar="SIZE", help="put a microSD card of this size in the slot (/dev/mmcblk0), e.g. 8G; "
+                   "the card is a file of the instance, empty the first time")
+    s.add_argument("--nvme", metavar="SIZE", help="put an NVMe SSD of this size in the M.2 slot (/dev/nvme0n1), e.g. 64G; "
+                   "kept with the instance like the card")
     s.add_argument("--ephemeral", action="store_true", help="throw away all changes when the emulator stops")
     s.add_argument("--open", choices=("browser", "app", "none"), help="how to show the device once it is up")
     s.add_argument("--display", default="none", choices=("none", "gtk", "sdl"), help="show QEMU's own window (boot console)")

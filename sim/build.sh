@@ -23,7 +23,12 @@ rm /root/k.tar.gz
 # it. 25 °C is where Flipper's own model of the gauge starts.
 sed -i 's/val->intval = 26;/val->intval = 250;/' drivers/power/supply/test_power.c
 cp "/boot/config-$REL" .config
-scripts/config -m MAC80211_HWSIM -m TEST_POWER -m WWAN_HWSIM -m VETH -m DRM_VIRTIO_GPU -m VIRTIO_INPUT -m USB_DUMMY_HCD
+# PCI_HOST_GENERIC is the driver of QEMU's PCI bus, where the card of `--sd` and the
+# drive of `--nvme` sit; it only adds a module. MMC_SDHCI_PCI must stay off: it selects
+# MMC_SDHCI_IO_ACCESSORS, which changes a structure of the SDHCI core built into the
+# running kernel (see f1emu_sdhci.c, which is used instead).
+scripts/config -m MAC80211_HWSIM -m TEST_POWER -m WWAN_HWSIM -m VETH -m DRM_VIRTIO_GPU -m VIRTIO_INPUT -m USB_DUMMY_HCD \
+  -m PCI_HOST_GENERIC
 make olddefconfig >/dev/null
 # The tarball has no git history, so the -g<commit> suffix has to be given back.
 make -j"$(nproc)" LOCALVERSION="-g$SHA" modules_prepare >/dev/null
@@ -32,12 +37,15 @@ make -j"$(nproc)" LOCALVERSION="-g$SHA" modules_prepare >/dev/null
 # symbols exist in the running kernel, so missing ones are only warnings here.
 MODULES="drivers/net/wireless/virtual/mac80211_hwsim.ko drivers/power/supply/test_power.ko drivers/net/wwan/wwan_hwsim.ko
   drivers/net/veth.ko drivers/gpu/drm/virtio/virtio-gpu.ko drivers/virtio/virtio_dma_buf.ko drivers/virtio/virtio_input.ko
-  drivers/usb/gadget/udc/dummy_hcd.ko"
+  drivers/usb/gadget/udc/dummy_hcd.ko drivers/pci/controller/pci-host-generic.ko"
 make -j"$(nproc)" LOCALVERSION="-g$SHA" KBUILD_MODPOST_WARN=1 $MODULES 2>&1 | grep -v 'modpost' || true
 cp $MODULES /root/out/
-# The project's own module (f1emu_sim.c, copied in beside this script), against the same tree.
-mkdir -p /root/f1emu_sim
-cp /root/f1emu_sim.c /root/f1emu_sim/
-echo 'obj-m := f1emu_sim.o' > /root/f1emu_sim/Makefile
-make -j"$(nproc)" LOCALVERSION="-g$SHA" KBUILD_MODPOST_WARN=1 M=/root/f1emu_sim modules 2>&1 | grep -v 'modpost' || true
-cp /root/f1emu_sim/f1emu_sim.ko /root/out/
+# The project's own modules (f1emu_*.c, copied in beside this script), against the same
+# tree. The SD controller's is built on the SDHCI core's header, which is not a public one.
+for own in f1emu_sim f1emu_sdhci; do
+  mkdir -p "/root/$own"
+  cp "/root/$own.c" "/root/$own/"
+  printf 'obj-m := %s.o\nccflags-y := -I$(srctree)/drivers/mmc/host\n' "$own" > "/root/$own/Makefile"
+  make -j"$(nproc)" LOCALVERSION="-g$SHA" KBUILD_MODPOST_WARN=1 M="/root/$own" modules 2>&1 | grep -v 'modpost' || true
+  cp "/root/$own/$own.ko" /root/out/
+done
