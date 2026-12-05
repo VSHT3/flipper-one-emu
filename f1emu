@@ -868,8 +868,9 @@ def storage_image(inst, kind, size):
         return
     have = json.loads(run(["qemu-img", "info", "--output=json", file]).stdout)["virtual-size"]
     if have != size:
-        raise Fail(f"instance '{inst.name}' already has a {'card' if kind == 'sd' else 'drive'} of {have >> 20} M; "
-                   f"start it with --{kind} {have >> 20}M, or delete {file} first to get an empty one")
+        text = f"{have >> 30}G" if have % 2**30 == 0 else f"{have >> 20}M"
+        raise Fail(f"instance '{inst.name}' already has a {'card' if kind == 'sd' else 'drive'} of {text}; "
+                   f"start it with --{kind} {text}, or delete {file} first to get an empty one")
 
 
 # ---------- commands ----------
@@ -914,9 +915,12 @@ def cmd_start(a):
         grown = bool(size)
     elif a.disk_size:
         raise Fail("--disk-size only applies when the instance is created; run `f1emu reset` first")
-    # The card and the M.2 drive are files beside the disk: empty when first asked
-    # for and kept from then on, so a later start with the option finds what the OS wrote.
-    sd, nvme = (parse_size(asked) if asked else None for asked in (a.sd, a.nvme))
+    # The card and the M.2 drive are files beside the disk, empty at first. Once in
+    # they stay in, start after start, with what the OS wrote to them, until `none`
+    # takes them out; the file is kept even then, for the same size to bring back.
+    was = state.get("machine", {})
+    sd, nvme = (None if asked == "none" else parse_size(asked) if asked else was.get(kind)
+                for kind, asked in (("sd", a.sd), ("nvme", a.nvme)))
     for kind, size in (("sd", sd), ("nvme", nvme)):
         if size:
             storage_image(inst, kind, size)
@@ -940,8 +944,7 @@ def cmd_start(a):
         other = [flag for flag, given in (("--memory", a.memory), ("--cpus", a.cpus), ("--append", a.append),
                                           ("--qemu-arg", a.qemu_arg), ("--kernel", a.kernel), ("--ephemeral", a.ephemeral),
                                           ("--no-network", a.no_network), ("--profile", profile != state["profile"]),
-                                          ("--sd", sd and sd != state["machine"].get("sd")),
-                                          ("--nvme", nvme and nvme != state["machine"].get("nvme"))) if given]
+                                          ("--sd", sd != was.get("sd")), ("--nvme", nvme != was.get("nvme"))) if given]
         if other or state["suspended"] != qemu_version():
             say("Not resuming the suspended state: " + (f"{', '.join(other)} asks for another machine" if other
                                                        else "QEMU has changed since") + "; starting afresh")
@@ -1115,11 +1118,14 @@ def cmd_status(a):
             line += f" disk {inst.disk.stat().st_size / 1e6:.0f} MB of changes"
         if not up and s.get("ended") in ENDED:
             line += f"  ({ENDED[s['ended']]})"
+        # What is in the microSD slot and the M.2 slot (bytes), for the next start too.
+        storage = {kind: s.get("machine", {}).get(kind) for kind in ("sd", "nvme")}
+        line += "".join(f"  {kind} {size / 2**30:g} GB" for kind, size in storage.items() if size)
         print(line)
         listed.append({"name": inst.name, "running": up, "suspended": bool(s.get("suspended")) and not up,
                        "build": s["build"], "profile": s["profile"],
                        "url": inst.view_url() if up else None, "ssh_port": s["ssh_port"] if up else None,
-                       "ephemeral": bool(s.get("ephemeral")), "ended": None if up else s.get("ended")})
+                       "ephemeral": bool(s.get("ephemeral")), "ended": None if up else s.get("ended")} | storage)
     return listed
 
 
@@ -3142,10 +3148,10 @@ def main():
     s.add_argument("--no-sim", action="store_true", help="ignore the `sim` setting of the config file")
     s.add_argument("--video", action="store_true", help="turn the video output on; it is shown in the remote view")
     s.add_argument("--disk-size", metavar="SIZE", help="grow the disk when creating the instance, e.g. 16G")
-    s.add_argument("--sd", metavar="SIZE", help="put a microSD card of this size in the slot (/dev/mmcblk0), e.g. 8G; "
-                   "the card is a file of the instance, empty the first time")
-    s.add_argument("--nvme", metavar="SIZE", help="put an NVMe SSD of this size in the M.2 slot (/dev/nvme0n1), e.g. 64G; "
-                   "kept with the instance like the card")
+    s.add_argument("--sd", metavar="SIZE", help="put an empty microSD card of this size in the slot (/dev/mmcblk0), e.g. 8G; "
+                   "it stays in for later starts, with what was written to it, until `--sd none`")
+    s.add_argument("--nvme", metavar="SIZE", help="put an empty NVMe SSD of this size in the M.2 slot (/dev/nvme0n1), "
+                   "e.g. 64G; it stays like the card, until `--nvme none`")
     s.add_argument("--ephemeral", action="store_true", help="throw away all changes when the emulator stops")
     s.add_argument("--open", choices=("browser", "app", "none"), help="how to show the device once it is up")
     s.add_argument("--display", default="none", choices=("none", "gtk", "sdl"), help="show QEMU's own window (boot console)")
