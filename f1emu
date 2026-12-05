@@ -1930,6 +1930,15 @@ def sim_on(inst, kinds):
                      "{ [ ! -e /etc/udev/rules.d/99-network-leds.rules ] || [ ! -e /sys/class/leds/flipper-one:rgb:eth0 ] || "
                      "{ udevadm trigger --action=add --subsystem-match=net && udevadm settle; }; }")
         restart = True
+    if {"wifi", "laptop"} & set(kinds):
+        # The Router profile shares its uplink with whoever joins its LAN bridge, by a NAT
+        # table of NetworkManager's. At boot Samba's unit loads firewall rules of its own in
+        # the same second, and afterwards that table was not there on any boot looked at
+        # (build 2511): clients got an address and no internet. Bringing the LAN up again
+        # makes it. Before the simulators that hang clients on the bridge; these steps run
+        # in the order of the list, so it is put at its head.
+        steps.insert(0, "{ ! systemctl -q is-active router-lan-bridge 2>/dev/null || "
+                        "nft list table ip nm-shared-br-lan >/dev/null 2>&1 || systemctl restart router-lan-bridge; }")
     if "laptop" in kinds:
         steps.append("{ ip netns list | grep -q '^laptop' || sh /run/f1emu/laptop.sh up; }")
     if restart:

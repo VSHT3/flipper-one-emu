@@ -83,6 +83,31 @@ ap 3 "HomeNet" 2462 -78 "correct horse battery"
 ap 5 "HomeNet 5G" 5180 -80 "correct horse battery"
 ap 6 "Flipper Lab 6E" 5975 -55 "flipperone" wpa3
 
+# The Router profile makes the Flipper's own card an access point (router-ap-5g.service,
+# on 2.4 GHz should that fail). The service gave up at boot, for want of a card, and its
+# network's name is too long here: the OS ends it with the board's serial number, 16
+# characters on the device, and without one takes the 32 of the machine ID, which makes
+# a name NetworkManager refuses (32 bytes at most). The profiles are handed to it again
+# with the name cut to that, in /run, and the service is started anew.
+own=
+if systemctl cat router-ap-5g.service >/dev/null 2>&1; then
+  mkdir -p /run/NetworkManager/system-connections
+  for f in /etc/NetworkManager/system-connections/wifi-router*.nmconnection; do
+    grep -qE '^ssid=.{33}' "$f" 2>/dev/null || continue
+    sed -E 's/^(ssid=.{32}).*/\1/' "$f" > "/run/NetworkManager/system-connections/${f##*/}"
+    chmod 600 "/run/NetworkManager/system-connections/${f##*/}"
+  done
+  nmcli connection reload
+  # The fallback's failure is the boot's, like this one's was: gone once 5 GHz is up.
+  if systemctl restart router-ap-5g.service 2>/dev/null; then systemctl reset-failed router-ap-2g.service 2>/dev/null || true; fi
+  # A moment more for the 2.4 GHz one, which starts by itself when 5 GHz has failed.
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    own=$(iw dev wlan0 info | sed -n 's/^[[:space:]]*ssid //p')
+    [ -z "$own" ] || break
+    sleep 1
+  done
+fi
+
 # A pretend phone that joins "Flipper Lab" and rejoins every 40 seconds, so there
 # is always traffic, and a fresh WPA2 handshake, in the air to look at.
 phy=$(basename "$(readlink /sys/class/net/wlan4/phy80211)")
@@ -90,8 +115,26 @@ ip netns add f1phone
 iw phy "$phy" set netns name f1phone
 mkdir -p $D/phone
 printf 'ctrl_interface=%s/phone\nnetwork={\n ssid="Flipper Lab"\n psk="flipperone"\n}\n' $D > $D/phone.conf
+if [ -n "$own" ]; then
+  # A router is there for its clients: the phone joins the Flipper's own network instead.
+  psk=$(nmcli -s -g 802-11-wireless-security.psk connection show "$(nmcli -g GENERAL.CONNECTION device show wlan0)") || psk=
+  [ -z "$psk" ] || printf 'network={\n ssid="%s"\n psk="%s"\n priority=5\n}\n' "$own" "$psk" >> $D/phone.conf
+fi
 ip netns exec f1phone wpa_supplicant -B -i wlan4 -c $D/phone.conf -P $D/phone.pid >/dev/null
 ip netns exec f1phone ip addr add 10.77.1.200/24 dev wlan4
+if [ -n "$own" ]; then
+  # It asks the Flipper for an address, and has its internet through it.
+  cat > $D/phone-dhcp.sh <<'S'
+#!/bin/sh
+case "$1" in bound|renew)
+  ip addr replace "$ip/${mask:-24}" dev "$interface"
+  ip route replace default via "$router"
+  mkdir -p /etc/netns/f1phone && echo "nameserver $dns" > /etc/netns/f1phone/resolv.conf;;
+esac
+S
+  chmod +x $D/phone-dhcp.sh
+  ip netns exec f1phone busybox udhcpc -i wlan4 -b -p $D/phone-dhcp.pid -s $D/phone-dhcp.sh >/dev/null 2>&1 || true
+fi
 setsid sh -c "while sleep 40; do ip netns exec f1phone wpa_cli -p $D/phone -i wlan4 reassociate; ip netns exec f1phone ping -c 3 -W 1 10.77.1.1; done" >/dev/null 2>&1 &
 # The tap that sees every frame of the simulated air.
 ip link set hwsim0 up
