@@ -39,7 +39,6 @@ import termios
 import threading
 import time
 import tomllib
-import tty
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2046,7 +2045,7 @@ class LaptopShell:
     says which machine this is; its history lasts as long as the guest runs.
     """
     def __init__(self, inst, port, rows, cols):
-        self.inst, self.space, self.why = inst, LAPTOPS[port], None
+        self.inst, self.space, self.why, self.raw = inst, LAPTOPS[port], None, False
         start = (f"command -v bash >/dev/null && PS1='laptop-{port}:\\w\\$ ' exec bash --norc --noprofile -i; "
                  f"PS1='laptop-{port}# ' exec sh -i")
         command = (f"exec ip netns exec {self.space} env TERM=xterm-256color LANG=C.UTF-8 "
@@ -2054,8 +2053,6 @@ class LaptopShell:
         base, target = inst.ssh_base(root=True)
         self.master, slave = pty.openpty()
         try:
-            # As ssh sets it a moment later; until then the terminal would echo what is typed.
-            tty.setraw(slave)
             self.resize(rows, cols)
             # No escape character: `~.` typed after Enter is the shell's, not ssh's.
             self.ssh = subprocess.Popen([sys.executable, "-c", OWN_TERMINAL, *base, "-tt", "-e", "none",
@@ -2072,6 +2069,12 @@ class LaptopShell:
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, size)
 
     def type(self, data):
+        # ssh hands this terminal's settings to the shell's and then turns them off here,
+        # so they must be the ordinary ones at first. A key typed before it has done
+        # that would be echoed by this end too, and held back until Enter.
+        while not self.raw and self.ssh.poll() is None:
+            self.raw = not termios.tcgetattr(self.master)[3] & termios.ECHO
+            time.sleep(0 if self.raw else 0.01)
         while data:
             data = data[os.write(self.master, data):]
 
