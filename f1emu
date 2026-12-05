@@ -977,6 +977,16 @@ def open_view(inst, how):
         subprocess.Popen(["xdg-open", url], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# What the sound server of the device calls the NAU8822 codec's two ends. flipctl plays
+# every app on the first by name (`PULSE_SINK`, `PIPEWIRE_NODE`), and the Voice recorder,
+# the Screen Recorder and the USB Audio Bridge record from the second by name: the
+# built-in microphone is its left channel, the microphone of a headset its right.
+SPEAKER = "alsa_output.platform-sound.stereo-fallback"
+MICROPHONES = "alsa_input.platform-sound.stereo-fallback"
+# The microphones' own inputs, and this PC's microphone as the guest gets it.
+MIC_INPUTS, PC_MIC = "f1emu-microphones", "f1emu-pc-microphone"
+JACK = {"none": "nothing in the 3.5 mm jack", "headphones": "headphones in the 3.5 mm jack",
+        "headset": "a headset in the 3.5 mm jack; its microphone hears what this PC's does"}
 AUDIO_CONF = """\
 context.spa-libs = {{
     audio.convert.* = audioconvert/libspa-audioconvert
@@ -986,13 +996,46 @@ context.modules = [
     {{ name = libpipewire-module-protocol-native }}
     {{ name = libpipewire-module-client-node }}
     {{ name = libpipewire-module-adapter }}
-{tunnels}]
-"""
-AUDIO_TUNNEL = """\
     {{ name = libpipewire-module-pulse-tunnel
-      args = {{ tunnel.mode = {mode} pulse.server.address = "tcp:10.0.2.2:{port}"
-               stream.props = {{ node.name = "pc-{mode}" node.description = "{label}" }} }} }}
+      args = {{ tunnel.mode = sink pulse.server.address = "tcp:10.0.2.2:{port}" {sink}
+               stream.props = {{ node.name = "{speaker}" node.description = "Speaker and headphones (this PC)" }} }} }}
+    {{ name = libpipewire-module-loopback
+      args = {{ audio.position = [ FL FR ]
+               capture.props = {{ node.name = "{mic_inputs}" node.autoconnect = false }}
+               playback.props = {{ node.name = "{microphones}" media.class = Audio/Source
+                                  node.description = "Built-in and headset microphone" }} }} }}
+{mic}]
 """
+# One channel: the device's microphones are one channel each. Not an `Audio/Source`, so
+# that it is no second microphone to the guest's programs; f1emu links it itself.
+AUDIO_MIC = """\
+    {{ name = libpipewire-module-pulse-tunnel
+      args = {{ tunnel.mode = source pulse.server.address = "tcp:10.0.2.2:{port}" {source}
+               audio.channels = 1 audio.position = [ MONO ]
+               stream.props = {{ node.name = "{pc_mic}" node.description = "This PC's microphone"
+                                media.class = Audio/Source/Internal }} }} }}
+"""
+# The PC's microphone to the built-in microphone, and to the headset's while one is
+# plugged in. Run again whenever the jack changes; the tunnel's port is there once it
+# has reached the PC.
+AUDIO_LINK = """\
+for i in $(seq 50); do pw-link -o 2>/dev/null | grep -q '^{pc_mic}:' && break; sleep 0.2; done
+out=$(pw-link -o | grep -m1 '^{pc_mic}:') || {{ echo "this PC's microphone did not reach the guest"; exit 1; }}
+pw-link "$out" {mic_inputs}:input_FL 2>/dev/null
+pw-link {unlink} "$out" {mic_inputs}:input_FR 2>/dev/null
+true
+"""
+
+
+def pc_sound(kind, name):
+    """A `target.object` for the tunnel, after checking that this PC has a sink or source of that name."""
+    if not name:
+        return ""
+    have = [line.split("\t")[1] for line in run(["pactl", "list", "short", kind + "s"]).stdout.splitlines() if "\t" in line]
+    if name not in have:
+        raise Fail(f"this PC has no sound {kind} called '{name}'; it has: {', '.join(have) or 'none'} "
+                   f"(`pactl list short {kind}s`)")
+    return f'target.object = "{name}"'
 
 
 def audio_off(inst):
@@ -1007,26 +1050,43 @@ def audio_off(inst):
         inst.save(audio_port=None)
 
 
-def audio_on(inst, mic):
-    """Give the guest a sound card by tunnelling its PipeWire to the host's sound server.
+def audio_on(inst, mic, sink=None, source=None):
+    """Give the guest the device's speaker and microphones by tunnelling its PipeWire to the host's sound server.
 
     The kernel has no driver for any sound device QEMU can emulate, so the guest
-    gets a network sink (and optionally a source) instead. 10.0.2.2 is the host
-    as seen through QEMU's NAT; on the host side the port is loopback-only.
+    gets a network sink (and optionally a source) instead, under the names the
+    codec's have on the device. 10.0.2.2 is the host as seen through QEMU's NAT;
+    on the host side the port is loopback-only. `sink` and `source` name what
+    of this PC to play on and listen to; without them it is the PC's defaults.
+    The microphones are there without `mic` too, and hear silence.
     """
     if not shutil.which("pactl"):
         raise Fail("pactl not found; sound needs PipeWire or PulseAudio on this PC")
+    sink, source = pc_sound("sink", sink), pc_sound("source", source)
     audio_off(inst)
     port = free_port("127.0.0.1", 4714)
     run(["pactl", "load-module", "module-native-protocol-tcp", "listen=127.0.0.1", f"port={port}",
          "auth-ip-acl=127.0.0.1"])
-    inst.save(audio_port=port)
-    tunnels = AUDIO_TUNNEL.format(mode="sink", port=port, label="PC speakers")
-    if mic:
-        tunnels += AUDIO_TUNNEL.format(mode="source", port=port, label="PC microphone")
+    inst.save(audio_port=port, audio_mic=bool(mic))
+    names = {"speaker": SPEAKER, "microphones": MICROPHONES, "mic_inputs": MIC_INPUTS, "pc_mic": PC_MIC, "port": port}
+    conf = AUDIO_CONF.format(sink=sink, mic=AUDIO_MIC.format(source=source, **names) if mic else "", **names)
     inst.ssh("systemctl --user stop f1emu-audio 2>/dev/null; systemctl --user reset-failed f1emu-audio 2>/dev/null; "
-             f"cat > $XDG_RUNTIME_DIR/f1emu-audio.conf <<'EOF'\n{AUDIO_CONF.format(tunnels=tunnels)}EOF\n"
+             f"cat > $XDG_RUNTIME_DIR/f1emu-audio.conf <<'EOF'\n{conf}EOF\n"
              "systemd-run --user --quiet --unit f1emu-audio pipewire -c $XDG_RUNTIME_DIR/f1emu-audio.conf")
+    if mic:
+        audio_jack(inst)
+
+
+def audio_jack(inst, plug=None):
+    """Link this PC's microphone to the microphones the jack's state leaves with a signal; `plug` changes that state."""
+    if plug:
+        inst.save(jack=plug)
+    if not inst.state.get("audio_port") or not inst.state.get("audio_mic"):
+        return
+    unlink = "" if inst.state.get("jack") == "headset" else "-d"
+    done = inst.ssh(AUDIO_LINK.format(unlink=unlink, pc_mic=PC_MIC, mic_inputs=MIC_INPUTS), timeout=40, check=False)
+    if done.returncode:
+        raise Fail(done.stdout.strip()[-300:] or "the guest did not answer; try again")
 
 
 def unmount_all(inst):
@@ -1226,10 +1286,10 @@ def cmd_start(a):
             profile_switch_on(inst, meta)
         except (Fail, subprocess.TimeoutExpired) as e:
             warn(f"the device's OS Profiles menu cannot start another profile here: {e}")
-    mic = a.mic or conf["mic"]
+    mic = a.mic or bool(a.audio_source) or conf["mic"]
     if (conf["audio"] or mic) and not a.no_audio and opts["network"]:
         try:
-            audio_on(inst, mic)
+            audio_on(inst, mic, a.audio_sink, a.audio_source)
         except (Fail, subprocess.TimeoutExpired) as e:
             warn(f"no sound: {e}")
     if (opts["sd"] or opts["nvme"]) and not resume:    # resumed, the drivers are as they were
@@ -1700,8 +1760,9 @@ def cmd_audio(a):
         inst.ssh("systemctl --user stop f1emu-audio", check=False)
         say("Sound disconnected")
     else:
-        audio_on(inst, a.mic)
-        say("Sound connected to this PC" + (", microphone included" if a.mic else ""))
+        mic = a.mic or bool(a.audio_source)
+        audio_on(inst, mic, a.audio_sink, a.audio_source)
+        say("Sound connected to this PC" + (", microphone included" if mic else ""))
 
 
 def cmd_mount(a):
@@ -3547,6 +3608,10 @@ def main():
     s.add_argument("--no-network", action="store_true", help="cut the guest off from the internet")
     s.add_argument("--no-audio", action="store_true", help="do not connect the guest's sound to this PC")
     s.add_argument("--mic", action="store_true", help="also give the guest this PC's microphone")
+    s.add_argument("--audio-sink", metavar="NAME", help="play the guest's sound on this sink of the PC instead of "
+                   "its default one (`pactl list short sinks`)")
+    s.add_argument("--audio-source", metavar="NAME", help="the source of the PC the guest's microphone listens to "
+                   "instead of the default one (`pactl list short sources`); implies --mic")
     s.add_argument("--sim", metavar="KINDS", help="pretend hardware to load: all, or a comma list of wifi,battery,modem,bluetooth")
     s.add_argument("--no-sim", action="store_true", help="ignore the `sim` setting of the config file")
     s.add_argument("--video", action="store_true", help="turn the video output on; it is shown in the remote view")
@@ -3617,6 +3682,9 @@ def main():
     s = add("audio", cmd_audio, "connect or disconnect the guest's sound while it runs")
     s.add_argument("state", choices=("on", "off"))
     s.add_argument("--mic", action="store_true", help="also give the guest this PC's microphone")
+    s.add_argument("--audio-sink", metavar="NAME", help="play on this sink of the PC instead of its default one")
+    s.add_argument("--audio-source", metavar="NAME", help="listen to this source of the PC instead of its default one; "
+                   "implies --mic")
 
     s = add("mount", cmd_mount, "show a folder of the device as a folder on this PC (needs sshfs)")
     s.add_argument("dir", help="empty folder on this PC")
