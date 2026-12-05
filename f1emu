@@ -716,9 +716,10 @@ def page_auth_ok(auth, password):
     return hmac.compare_digest(page_hash(password, auth["salt"]), auth["hash"])
 
 
-def start_auth(inst, listen, given, conf):
+def start_auth(inst, listen, given, conf, same):
     """The password of the remote view for this start: (what to keep, the password if it is
-    to be printed, where it came from). `given` is --password: None, "" for any, or the text."""
+    to be printed, where it came from). `given` is --password: None, "" for any, or the text.
+    `same` is `f1emu restart` asking for the one the instance had."""
     old = inst.state.get("auth")
     password = given or str(conf["password"])
     if password:
@@ -727,21 +728,21 @@ def start_auth(inst, listen, given, conf):
         return auth, password if given else None, "given" if given else "config"
     if given is None and loopback(listen):
         return None, None, None
+    if same and old:
+        return old, None, "kept"
     if given is None:
         say(f"The remote view is shared on the network (--listen {listen}), so it gets a password")
-    if old:
-        return old, None, "kept"
     password = secrets.token_urlsafe(9)
     return page_auth(password), password, "generated"
 
 
 def public_args(args, password):
-    """The options of a start as kept for `restart`, without the password's text: a bare
-    --password then stands for the one the instance has."""
+    """The options of a start as kept for `restart`, without the password's text: the
+    instance keeps only what checks it, and `restart` asks for that again."""
     kept, value_next = [], False
     for arg in args:
         name = arg.split("=")[0]
-        if value_next and arg == password:
+        if value_next and arg == password or arg == "--same-password":
             value_next = False
         elif len(name) > 3 and "--password".startswith(name):   # argparse takes any unambiguous beginning
             kept.append("--password")
@@ -842,7 +843,7 @@ def cmd_start(a):
     if inst.running():
         say(f"Instance '{inst.name}' is already running at {inst.view_url()}")
         if a.password is not None:
-            warn("--password is taken when an instance starts; this one keeps what it has until `f1emu restart`")
+            warn("--password is taken when an instance starts; stop this instance and start it with --password to change it")
         open_view(inst, a.open or conf["open"])
         return {"name": inst.name, "url": inst.view_url(), "ssh_port": inst.state["ssh_port"], "already_running": True}
     need("qemu-system-aarch64", "qemu-img", "ssh-keygen")
@@ -911,7 +912,7 @@ def cmd_start(a):
     if a.print_command:
         print(" ".join(f"'{c}'" if " " in c else c for c in cmd))
         return
-    auth, password, password_from = start_auth(inst, listen, a.password, conf)
+    auth, password, password_from = start_auth(inst, listen, a.password, conf, a.same_password)
     inst.save(auth=auth)
     say(("Resuming" if resume else "Starting") + f" Flipper OS build {meta['name']}, profile {entry['profile']}, kernel {entry['version']}")
     if entry["profile"] != "Minimal" and not a.video:
@@ -972,9 +973,15 @@ def cmd_start(a):
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "_viewer", "-n", inst.name],
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     shown = inst.view_url()
+    # The address is printed and opened next: by then the proxy has to answer there.
+    for _ in range(50):
+        try:
+            socket.create_connection((urllib.parse.urlsplit(shown).hostname, opts["port"]), timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.1)
     about = {"generated": f"{password}  (generated; shown this once, `f1emu open` logs in without it)",
-             "config": f"the one in {CONFIG}", "kept": "as set at an earlier start; `f1emu open` logs in without it, "
-             "--password TEXT sets another"}.get(password_from)
+             "config": f"the one in {CONFIG}", "kept": "the same as before the restart"}.get(password_from)
     if password:
         # One click or one message to somebody: the address logs in by itself.
         shown += "?key=" + urllib.parse.quote(password, safe="")
@@ -1308,8 +1315,9 @@ def cmd_restart(a):
     run(me + ["stop", "-n", inst.name], capture_output=False)
     if a.reset:
         shutil.rmtree(inst.dir)
-    # Whoever asked is already looking at the remote view; do not open another.
-    os.execv(sys.executable, me + ["start", *args, "--open", "none"])
+    # Whoever asked is already looking at the remote view; do not open another. And they
+    # stay logged in: a password made up for the last start is not made up anew.
+    os.execv(sys.executable, me + ["start", *args, "--open", "none", "--same-password"])
 
 
 def snapshots(inst):
@@ -2563,7 +2571,7 @@ def cmd_completion(a):
     about = {c.dest: c.help or "" for c in a.sub._choices_actions}
     words = {}
     for name, sp in commands.items():
-        flags = [o for act in sp._actions for o in act.option_strings if o.startswith("--")]
+        flags = [o for act in sp._actions if act.help != argparse.SUPPRESS for o in act.option_strings if o.startswith("--")]
         values = [str(c) for act in sp._actions if not act.option_strings and act.choices for c in act.choices]
         words[name] = (flags, values)
     if a.shell == "fish":
@@ -2720,6 +2728,8 @@ def main():
     s.add_argument("--listen", help="address the remote view binds to; 0.0.0.0 shares it on your network")
     s.add_argument("--password", nargs="?", const="", metavar="TEXT", help="ask for this password before showing the "
                    "remote view; without TEXT one is made up and printed. A shared view (--listen) always has one")
+    # What `f1emu restart` adds.
+    s.add_argument("--same-password", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--forward", action="append", default=[], metavar="HOST:GUEST[/udp]", help="forward one more port (repeatable)")
     s.add_argument("--no-network", action="store_true", help="cut the guest off from the internet")
     s.add_argument("--no-audio", action="store_true", help="do not connect the guest's sound to this PC")
