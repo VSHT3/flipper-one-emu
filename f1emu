@@ -1304,17 +1304,31 @@ VIDEO_DESKTOP = {
     "/etc/systemd/user/plasma-kwin_wayland.service.d/zz-f1emu.conf": "[Service]\nEnvironment=KWIN_COMPOSE=Q\n",
     "/etc/environment.d/90-f1emu-video.conf": "QT_QUICK_BACKEND=software\n",
 }
+# The TV-Media-Box profile starts Kodi only once `kodi-display-gate` sees a screen on a
+# connector named HDMI-A-1 or DP-1. QEMU's is Virtual-1, so the gate waited for ever and
+# the boot never finished. This one takes a screen on any connector.
+VIDEO_KODI = {
+    "/etc/systemd/system/kodi.service.d/zz-f1emu.conf":
+        "[Service]\nExecStartPre=\nExecStartPre=/bin/sh -c 'until grep -qx connected /sys/class/drm/card*-*/status "
+        "2>/dev/null; do sleep 1; done'\n",
+}
 # By what a profile puts on its screen (its display manager's unit, or the console): the
-# files that go onto the disk beside the drivers, and what makes the running system
-# take notice of them and of the screen.
+# files that go onto the disk beside the drivers, what makes the running system take
+# notice of them and of the screen, and what to tell the user.
 VIDEO_SETUP = {
     "sddm": (VIDEO_DESKTOP,
              # The user's service manager is running already (flipctl's apps live there).
-             "{ systemctl --user -M user@ daemon-reload || true; } && systemctl try-restart sddm"),
+             "{ systemctl --user -M user@ daemon-reload || true; } && systemctl try-restart sddm",
+             "the desktop takes about a minute to appear"),
+    "kodi": (VIDEO_KODI,
+             # Kodi's start is still waiting at the old gate.
+             "systemctl daemon-reload && systemctl restart --no-block kodi",
+             "Kodi takes about a minute to appear and is slow: it draws with OpenGL, in software here"),
     "console": ({VIDEO_CONSOLE_RULE: VIDEO_CONSOLE},
                 # The login prompt anew, on a clean screen: the console arrives with the boot's last
                 # lines and the drivers' own over it. Not under somebody who has logged in there.
-                "{ ! pgrep -t tty1 -x agetty >/dev/null || systemctl restart getty@tty1; }"),
+                "{ ! pgrep -t tty1 -x agetty >/dev/null || systemctl restart getty@tty1; }",
+                "this profile has no desktop, so it shows the text console (log in as user, password user)"),
 }
 
 
@@ -1327,13 +1341,18 @@ def video_on(inst):
     waiting without a screen and has to be restarted to notice. A profile
     without a desktop gets the text console there instead (VIDEO_CONSOLE).
     """
-    paths = [path for files, _ in VIDEO_SETUP.values() for path in files]
+    if inst.state.get("profile") == "No-Graphics":
+        # On the device a device tree overlay of this profile's boot entry powers the display
+        # controller, HDMI, DisplayPort and the GPU off. QEMU's board has no such overlay.
+        raise Fail("the No-Graphics profile has its video output switched off, as on the device; "
+                   "the same system with one is the Minimal profile (`f1emu start --profile Minimal --video`)")
+    paths = [path for files, _, _ in VIDEO_SETUP.values() for path in files]
     have = inst.ssh("[ ! -e /dev/dri/card0 ] || echo card; "
-                    "for unit in sddm; do ! systemctl cat $unit >/dev/null 2>&1 || echo $unit; done; "
+                    "for unit in sddm kodi; do ! systemctl cat $unit >/dev/null 2>&1 || echo $unit; done; "
                     f"for path in {' '.join(paths)}; do [ ! -e $path ] || echo $path; done",
                     root=True).stdout.split()
     shows = next((unit for unit in VIDEO_SETUP if unit in have), "console")
-    files, wake = VIDEO_SETUP[shows]
+    files, wake, told = VIDEO_SETUP[shows]
     if "card" in have and all(path in have for path in files):
         return
     steps = []
@@ -1357,9 +1376,7 @@ def video_on(inst):
     done = inst.ssh("{ " + " && ".join(steps) + "; } 2>&1", root=True, timeout=120, check=False)
     if done.returncode:
         raise Fail(done.stdout.strip()[-400:] or "the display driver did not load")
-    say("Video output is on; " + {
-        "sddm": "the desktop takes about a minute to appear",
-        "console": "this profile has no desktop, so it shows the text console (log in as user, password user)"}[shows])
+    say(f"Video output is on; {told}")
 
 
 def storage_on(inst, sd, nvme):
