@@ -9,7 +9,10 @@ What is left, most useful first within each section.
 - Minimal profile: put a text console on the video output, so there is
   something to see and type into.
 - Run on a laptop: a real terminal instead of one command at a time.
-- A password for the page when it is shared with `--listen 0.0.0.0`.
+- A shared view (`--listen 0.0.0.0`): the address printed is still
+  `127.0.0.1`, not the PC's network address, and the connection is plain
+  HTTP. `--open browser` and `--open app` with a password, a restart from
+  the page, and suspend and resume with one were not run.
 - The power meter follows Flipper's emulator of it. Check against the
   firmware once it drives the meter (flipperone-mcu-firmware issue 254; in
   December 2026 the firmware has the Wattmeter LED group and its brightness,
@@ -75,7 +78,9 @@ What is left, most useful first within each section.
 - USB: only the Composite gadget and the USB Keyboard app were tried on the
   loopback port. Not tried: Audio Bridge, Device Bridge, MTP from the
   laptop's end, the serial console on `/dev/ttyACM0`.
-- An empty battery only reads 0%. The real device would shut down.
+- `instance.json` is not written atomically; two `f1emu` processes saving
+  at once (a stop while the proxy notes that the battery ran empty) could
+  leave it broken.
 - Sub-GHz, LoRa and the other radios: nothing in the OS shows them yet, so
   there is nothing to drive. Revisit when Flipper ships that software.
 - The MCU: Flipper's `flipper-one-mcu-emulator` (m33mu) runs the real MCU
@@ -120,9 +125,16 @@ the order it would be noticed. The ideas are untried unless they say so.
 - USB Power Delivery and the Type-C port's state: the OS reads them from
   the MCU (UCSI). The battery simulator sets watts directly. Comes with the
   MCU, whose emulator has a model of the PD controller.
-- Battery and charger: `test_power` is one generic battery. The device has
-  a BQ25792 charger and a BQ28Z620 gauge with their own names and
-  properties, which flipctl's power pages may read; not compared.
+- Battery and charger: `test_power` is one generic battery with fixed
+  numbers. Compared in December 2026: flipctl shows a wrong time left, 0 Ah
+  capacity, no cycle count and no power flow on the idle screen; MTP's
+  battery level and the KDE monitor page miss the supplies by name. Needs
+  supplies of this project's own in `f1emu_sim`, replacing `test_power`:
+  `bq28z620-0` (the gauge's properties, computed times, real capacity,
+  settable temperature, announced on every change) and `bq257xx-charger`
+  (`current_now`, `voltage_now`, which flipctl reads every second on the
+  idle screen). The CPU temperature on the idle screen wants a thermal zone
+  `package-thermal`.
 - Bluetooth: none. The kernel's virtual controller (`hci_vhci`, if it can
   be built as a module like the others) with BlueZ's emulator behind it
   would give the OS an adapter and pretend devices around it.

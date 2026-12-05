@@ -48,8 +48,18 @@ The remote view is at `http://127.0.0.1:8899/`. Click the buttons on the
 picture or use the keyboard: arrows, Enter, Backspace, Tab, `z x c v b`, `a`.
 The column on its right holds what the emulator adds: the simulated
 hardware, the video output, screenshots, snapshots, factory reset and shut
-down. It runs commands in the guest for whoever can open the page, so think
-before sharing it with `--listen 0.0.0.0`.
+down.
+
+The page runs commands in the guest for whoever can open it. `--password
+TEXT` makes it ask for a password first; `--password` alone makes one up and
+prints it once. A view shared with `--listen 0.0.0.0` always has one. The
+address `f1emu start` prints (`http://…/?key=<password>`) logs a browser in
+with one click, and so does `f1emu open`, without the password. `password =
+"..."` in `config.toml` sets it for every start. Only a check value is kept
+in the instance, never the password; `f1emu restart` keeps it. The
+connection is plain HTTP, so the password is readable on the network it
+crosses. Tested with curl and headless Brave on one PC, not from a second
+machine.
 
 ![The device's menu, as saved by `f1emu screenshot`](docs/panel-menu.png)
 
@@ -59,7 +69,7 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 
 | Command | What it does |
 |---|---|
-| `start` | Boot. Options: `--build`, `--variant`, `--profile`, `--kernel`, `-m`, `-c`, `-p`, `--ssh-port`, `--listen`, `--forward`, `--no-network`, `--no-audio`, `--mic`, `--sim`, `--video`, `--disk-size`, `--ephemeral`, `--open browser\|app\|none`, `--display gtk`, `--append`, `--qemu-arg`, `-n NAME` |
+| `start` | Boot. Options: `--build`, `--variant`, `--profile`, `--kernel`, `-m`, `-c`, `-p`, `--ssh-port`, `--listen`, `--password [TEXT]`, `--forward`, `--no-network`, `--no-audio`, `--mic`, `--sim`, `--video`, `--disk-size`, `--ephemeral`, `--open browser\|app\|none`, `--display gtk`, `--append`, `--qemu-arg`, `-n NAME` |
 | `stop [--force] [--all]`, `suspend` | Clean shutdown, or kill; `suspend` (`stop --suspend`) keeps the running state for the next start |
 | `restart [--reset]` | Stop and start again with the options of the last start; `--reset` erases the disk in between |
 | `ssh [--root] [-- CMD]` | Shell in the guest (`user` has passwordless sudo) |
@@ -131,6 +141,7 @@ port = 8899
 open = "app"        # browser | app | none
 audio = true        # play the guest's sound on this PC
 mic = false         # give the guest this PC's microphone
+password = "..."    # ask for this before showing the remote view
 ```
 
 Data lives in `~/.local/share/flipper-one-emu`.
@@ -164,7 +175,14 @@ minutes, once.
   with the power flow, as the 24 Wh pack would; `--speed 60` makes that sixty
   times faster, `--speed 0` keeps the level where it is set. The level, a
   charger, or a device drawing power from the Flipper can be set; the OS
-  shows the matching power flow. `sim usb laptop` plugs in a computer over
+  shows the matching power flow. An empty battery with nothing charging it
+  turns the Flipper off: the OS itself ignores an empty battery (on the
+  device the pack's protection cuts the power), so the simulator shuts the
+  OS down cleanly. `f1emu status` then shows the instance stopped and says
+  why; the next start has a fresh battery at 50%. Still wrong, because
+  `test_power` cannot be told otherwise: the time left (always one hour),
+  the capacity in Ah (0), no cycle count, and no power flow number on the
+  idle screen. `sim usb laptop` plugs in a computer over
   the kernel's loopback USB port (`dummy_hcd`): the OS puts its real USB
   gadget on it, network link (`flipusb0`), serial console and MTP, and gives
   the laptop its address, as it does on the real device. Sharing the
