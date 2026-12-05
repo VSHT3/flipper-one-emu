@@ -2044,6 +2044,8 @@ class LaptopShell:
     reads. The shell is bash without the Flipper's own settings, so that its prompt
     says which machine this is; its history lasts as long as the guest runs.
     """
+    UNPLUGGED = "The laptop was unplugged."
+
     def __init__(self, inst, port, rows, cols):
         self.inst, self.space, self.why, self.raw = inst, LAPTOPS[port], None, False
         start = (f"command -v bash >/dev/null && PS1='laptop-{port}:\\w\\$ ' exec bash --norc --noprofile -i; "
@@ -2084,14 +2086,18 @@ class LaptopShell:
         self.ssh.terminate()
 
     def ended(self):
-        """Why the shell is over, in words for the page."""
+        """Why the shell is over: a WebSocket closing code and words for the page.
+
+        4000 is this terminal's own code for a laptop that is not there, where the
+        page does not offer a new shell.
+        """
         if not self.why:
             try:
                 there = self.inst.ssh(f"[ -e /run/netns/{self.space} ]", root=True, timeout=10, check=False).returncode
             except subprocess.TimeoutExpired:
                 there = 255
-            self.why = {0: "The shell ended.", 1: "The laptop was unplugged."}.get(there, "The Flipper does not answer.")
-        return self.why
+            self.why = {0: "The shell ended.", 1: self.UNPLUGGED}.get(there, "The Flipper does not answer.")
+        return (4000 if self.why == self.UNPLUGGED else 1000).to_bytes(2, "big") + self.why.encode()
 
 
 # WebSocket (RFC 6455), as much of it as the page's terminal needs.
@@ -2529,9 +2535,15 @@ def cmd_viewer(a):
 
             def printed():
                 try:
+                    pinged = time.monotonic()
                     while True:
-                        if not select.select([shell.master], [], [], 20)[0]:
+                        ready = select.select([shell.master], [], [], 20)[0]
+                        # By the clock, not only in a silence: the browser's answers are all
+                        # that is heard from someone who watches a ping without typing.
+                        if time.monotonic() - pinged >= 20:
                             send(WS_PING)
+                            pinged = time.monotonic()
+                        if not ready:
                             continue
                         try:
                             data = os.read(shell.master, 65536)
@@ -2539,7 +2551,7 @@ def cmd_viewer(a):
                             # Nothing holds the terminal's other end any more: ssh is gone.
                             break
                         send(WS_BYTES, data)
-                    send(WS_CLOSE, (1000).to_bytes(2, "big") + shell.ended().encode())
+                    send(WS_CLOSE, shell.ended())
                     self.connection.shutdown(socket.SHUT_WR)
                 except OSError:
                     # The browser left first; the loop below has noticed, or will.

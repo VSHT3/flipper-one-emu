@@ -420,8 +420,7 @@
   const usbText = el('span', { className: 'wide' });
   const usbRow = el('div', { className: 'row' }, usbText);
   const which = choice([['eth1', 'on ETH1'], ['usb', 'on USB-C1']], () => {});
-  // A shell on that laptop, in a terminal under the device (term.js). It replaced a
-  // row that ran one command at a time: whatever that did is typed here.
+  // A shell on that laptop, in a terminal docked under the device (term.js).
   let closeTerminal = null;
   const openIt = button('Open a terminal', async () => {
     try {

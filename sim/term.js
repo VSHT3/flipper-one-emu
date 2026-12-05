@@ -13,7 +13,7 @@
 const LINE = 17;      // px, the height of a row
 const KEEP = 2000;    // lines of the past to scroll back to
 const FG = '#C9CED6', BG = '#0E1014';
-const COLORS = ['#2A2F37', '#FF6B5E', '#58E06F', '#FFE14F', '#5C9DFF', '#D58CFF', '#4DE0E0', '#C9CED6',
+const COLORS = ['#2A2F37', '#FF6B5E', '#58E06F', '#FFE14F', '#4C8DFF', '#D58CFF', '#4DE0E0', '#C9CED6',
                 '#8A9099', '#FF948A', '#8CF5A0', '#FFEC8A', '#8DBBFF', '#E4B3FF', '#8EEFEF', '#FFFFFF'];
 // One of xterm's 256 colours: the 16 above, a cube of 6x6x6, 24 greys.
 const color = n => {
@@ -133,6 +133,7 @@ class Terminal {
   end(text) {
     this.other(false, true);
     this.calm();
+    this.cursorOn = false;
     this.write(new TextEncoder().encode(`${this.x ? '\r\n' : ''}\x1b[2m[${text}]\x1b[m\r\n`));
   }
 
@@ -486,7 +487,8 @@ const STYLE = `
   #f1term .head button { font: inherit; color: #FF8200; background: none; border: 1px solid #FF8200; border-radius: 6px;
                          padding: 2px 10px; cursor: pointer; }
   #f1term .head button:hover { background: rgba(255, 130, 0, .12); }
-  #f1term .rows { padding: 4px 8px; overflow: hidden scroll; outline: none; cursor: text; white-space: pre;
+  /* No padding above and below: scrolled to its end it would show a strip of the line before the screen. */
+  #f1term .rows { margin: 4px 0; padding: 0 8px; overflow: hidden scroll; outline: none; cursor: text; white-space: pre;
                   font: 13px/${LINE}px ui-monospace, 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace;
                   font-variant-ligatures: none; color: ${FG}; scrollbar-color: #3A404A transparent; }
   #f1term .rows div { height: ${LINE}px; }
@@ -560,12 +562,16 @@ export function openTerminal(laptop, title, closed) {
     const url = new URL(`f1emu/term?laptop=${laptop}&rows=${term.rows}&cols=${term.cols}`, location.href);
     const mine = ws = new WebSocket(url.href.replace(/^http/, 'ws'));
     ws.binaryType = 'arraybuffer';
-    ws.onopen = () => { live = true; };
+    ws.onopen = () => {
+      live = true;
+      term.cursorOn = true;
+    };
     ws.onmessage = e => term.write(new Uint8Array(e.data));
     ws.onclose = e => {
       if (ws !== mine) return;
       live = false;
-      term.end((e.reason || 'The emulator hung up.') + ' Enter starts a new shell.');
+      // 4000: the laptop is not there, see `LaptopShell.ended` in f1emu.
+      term.end((e.reason || 'The emulator hung up.') + (e.code === 4000 ? '' : ' Enter starts a new shell.'));
     };
   };
   connect();
