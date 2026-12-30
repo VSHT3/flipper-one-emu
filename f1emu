@@ -352,7 +352,7 @@ def profile_name(meta, asked):
             return have[name]
     if wanted == "no-graphics":
         raise Fail(f"build {meta['name']} has no profile '{asked}' any more; in its place Flipper has the Basic profile with "
-                   "Video Out set to Off (on the device: Settings, OS Profiles). In the emulator use "
+                   "Video Out set to Off (on the device: OS Profiles in the settings). In the emulator use "
                    "`f1emu start --profile Basic`, which has no video output either unless you add --video")
     raise Fail(f"build {meta['name']} has no profile '{asked}'; it has: {', '.join(sorted(have.values()))}")
 
