@@ -487,7 +487,13 @@ class Instance:
 
     def url(self, path=""):
         """The device's own web server, as forwarded by QEMU: what the commands talk to."""
-        return f"http://127.0.0.1:{self.state.get('guest_port', self.state['port'])}/{path}"
+        return "http://%s:%d/%s" % (*self.guest_address(), path)
+
+    def guest_address(self):
+        """Where QEMU forwards to that web server, see `guest_forward()`."""
+        state = self.state
+        # An instance started by an older f1emu has none written down: it is on 127.0.0.1.
+        return state.get("guest_host", "127.0.0.1"), state.get("guest_port", state["port"])
 
     def view_url(self, path=""):
         """The address a person opens: the view proxy, which sharpens the panel."""
@@ -604,6 +610,21 @@ def free_port(host, wanted, taken=()):
             except OSError:
                 continue
     raise Fail(f"no free port near {wanted}")
+
+
+def guest_forward(taken):
+    """An address and a port on this PC for the device's own web server, new for every start.
+
+    That server takes key presses, installs apps and updates the OS for whoever asks,
+    and does not look at which website a request comes from. The view proxy does, but a
+    website could go around it, straight to QEMU's forward. It cannot be told that this
+    is where to go, and must not be able to find out: at 127.0.0.1 it could try all the
+    ports. Every address in 127.0.0.0/8 is this PC, so the forward gets one of those by
+    chance: with the port about 2^40 places to look, too many to try. A Unix socket would
+    do as well, but only new versions of QEMU forward from one.
+    """
+    host = "127." + ".".join(str(1 + secrets.randbelow(254)) for _ in range(3))
+    return host, free_port(host, 1024 + secrets.randbelow(64000), taken)
 
 
 def ssh_public_key():
@@ -732,7 +753,8 @@ def qemu_command(inst, meta, entry, boot, opts):
         start, initrd, console = ("console=tty0 console=ttyFIQ0", inst.dir / "boot-menu.initrd",
                                   f"socket,id=con0,path={inst.dir / 'console.sock'},server=on,wait=off,logfile={inst.console}")
     append = f"{start} console=hvc0 {quirks}{credentials(ssh_public_key())} {opts['append']}".strip()
-    forwards = [f"hostfwd=tcp:127.0.0.1:{opts['guest_port']}-:8899", f"hostfwd=tcp:127.0.0.1:{opts['ssh_port']}-:22"]
+    forwards = [f"hostfwd=tcp:{opts['guest_host']}:{opts['guest_port']}-:8899",
+                f"hostfwd=tcp:127.0.0.1:{opts['ssh_port']}-:22"]
     for spec in opts["forward"]:
         m = re.fullmatch(r"(\d+):(\d+)(/udp)?", spec)
         if not m:
@@ -1178,9 +1200,9 @@ def cmd_start(a):
     listen = a.listen or conf["listen"]
     port = free_port(listen, a.port or conf["port"], taken)
     ssh_port = free_port("127.0.0.1", a.ssh_port or conf["ssh_port"], taken | {port})
+    guest_host, guest_port = guest_forward(taken | {port, ssh_port})
     opts = {
-        "listen": listen, "port": port, "ssh_port": ssh_port,
-        "guest_port": free_port("127.0.0.1", port + 10000 if port < 55000 else 18899, taken | {port, ssh_port}),
+        "listen": listen, "port": port, "ssh_port": ssh_port, "guest_host": guest_host, "guest_port": guest_port,
         "memory": a.memory or conf["memory"], "cpus": a.cpus or conf["cpus"],
         "append": a.append or "", "forward": a.forward, "network": not a.no_network,
         "ephemeral": a.ephemeral, "display": a.display, "qemu_arg": a.qemu_arg, "sd": sd, "nvme": nvme,
@@ -1204,8 +1226,9 @@ def cmd_start(a):
         else:
             opts |= state["machine"]
     inst.save(build=meta["name"], variant=meta["variant"], profile=entry["profile"], kernel=entry["version"],
-              port=opts["port"], ssh_port=opts["ssh_port"], guest_port=opts["guest_port"], listen=listen,
-              ephemeral=a.ephemeral, start_args=public_args(a.start_args, a.password), ended=None,
+              port=opts["port"], ssh_port=opts["ssh_port"], guest_host=opts["guest_host"],
+              guest_port=opts["guest_port"], listen=listen, ephemeral=a.ephemeral,
+              start_args=public_args(a.start_args, a.password), ended=None,
               machine={key: opts[key] for key in ("memory", "cpus", "append", "network", "qemu_arg", "sd", "nvme")})
     if opts["boot_menu"]:
         boot_menu_initrd(inst, meta, entry)
@@ -3280,7 +3303,7 @@ def cmd_viewer(a):
                 except OSError:
                     pass
                 return
-            upstream = http_client.HTTPConnection("127.0.0.1", state["guest_port"], timeout=120)
+            upstream = http_client.HTTPConnection(*inst.guest_address(), timeout=120)
             try:
                 headers = {k: v for k, v in self.headers.items() if k.lower() in ("content-type", "accept")}
                 # The device's page since build 2538: frames and keys share one WebSocket.
