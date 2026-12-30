@@ -3599,7 +3599,7 @@ def cmd_upgrade(a):
     base, where = inst.ssh_base()
     say("Copying ~/Files and ~/Apps out")
     with open(kept, "wb") as tar:
-        saved = subprocess.run(base + [where, "cd ~ && tar -cf - $(ls -d Files Apps 2>/dev/null)"], stdout=tar, stderr=subprocess.PIPE)
+        saved = subprocess.run(base + [where, "cd ~ && mkdir -p Files Apps && tar -cf - Files Apps"], stdout=tar, stderr=subprocess.PIPE)
     if saved.returncode:
         kept.unlink()
         raise Fail(f"could not copy the files out, nothing was changed: {saved.stderr.decode().strip()[-300:]}")
