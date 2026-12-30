@@ -14,7 +14,7 @@
 #   down     all of it away
 set -e
 D=/run/f1emu
-# The profile's name, after the OS's own (cellular-vodafone-uk).
+# The profile's name, after the OS's own of the time (cellular-vodafone-uk).
 PROFILE=cellular-test-network
 case "$1" in
   up)
@@ -59,12 +59,18 @@ S
     ;;
   profile)
     # As on the device, the data connection is NetworkManager's to make, with a
-    # profile that fits the SIM. A profile of the OS made for this SIM's network
-    # (00101, the test network) would be left to do it; the OS has them for real
-    # operators only, so the test network gets one here. It is kept in memory
-    # and is gone with the guest. IPv4 alone, which is all this operator has.
-    for u in $(nmcli -t -f UUID,TYPE connection show | sed -n 's/:gsm$//p'); do
-      [ "$(nmcli -g gsm.sim-operator-id connection show "$u")" != 00101 ] || exit 0
+    # profile that fits the SIM. The OS has one for any SIM since late December
+    # 2026 (`cellular`), which connects by itself and is left to do it: with a
+    # second one here, taking either down would only bring up the other. So would
+    # one made for this SIM's network (00101, the test network). Older builds
+    # have them for real operators only, to be connected by hand, so there the
+    # test network gets one here. It is kept in memory and is gone with the
+    # guest. IPv4 alone, which is all this operator has.
+    for u in $(nmcli -t -f UUID,TYPE,AUTOCONNECT connection show | sed -n 's/:gsm:yes$//p'); do
+      # The operator, the SIM and the modem a profile is tied to: none, for one that
+      # fits any. An empty value is an empty line, which the shell drops.
+      tied=$(nmcli -g gsm.sim-operator-id,gsm.sim-id,gsm.device-id connection show "$u")
+      case $tied in ''|00101) exit 0 ;; esac
     done
     nmcli -t connection add save no type gsm con-name $PROFILE ifname '*' \
       connection.autoconnect yes gsm.apn internet gsm.sim-operator-id 00101 ipv6.method disabled >/dev/null

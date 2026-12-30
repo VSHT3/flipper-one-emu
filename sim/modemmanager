@@ -43,6 +43,9 @@ STATE = "/run/f1emu/modem"
 # The image's own ModemManager. flipctl works the signal bars out itself for
 # anything older than 1.26, from the RSRP window used in readings() below.
 VERSION = "1.24.0"
+# The APN the network hands a modem that connects without naming one, as the OS's own
+# `cellular` profile does. ModemManager then reports it as the bearer's.
+APN = "internet"
 # How long a restart keeps the modem off the bus. A real one takes about a minute.
 RESTART = 8
 # ModemManager's states this modem is ever in, in the order it climbs them, and
@@ -440,7 +443,7 @@ def answer(fields, body, back):
         # and answers with the bearer once data flows.
         if blocked():
             raise Refused("WrongState", "the radio switch is off")
-        apn = dict(args[0]).get("apn", "")
+        apn = dict(args[0]).get("apn") or APN
         enabled, linking, why = True, True, 1
         waiting.append(back)
         progress()
