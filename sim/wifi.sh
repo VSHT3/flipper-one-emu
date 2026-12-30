@@ -138,5 +138,15 @@ S
   ip netns exec f1phone busybox udhcpc -i wlan4 -b -t 2 -T 2 -A 2 -p $D/phone-dhcp.pid -s $D/phone-dhcp.sh >/dev/null 2>&1 || true
 fi
 setsid sh -c "while sleep 40; do ip netns exec f1phone wpa_cli -p $D/phone -i wlan4 reassociate; ip netns exec f1phone ping -c 3 -W 1 10.77.1.1; done" >/dev/null 2>&1 &
+# Airplane Mode and the Wi-Fi switch of the device's menus turn off every radio the kernel
+# has, and that includes the neighbours', whichever namespace they are in. Turned on again,
+# their cards stay down: only the Flipper's has a NetworkManager to bring it back. So it is
+# done here, each time a radio is switched on. Up is all they need; the access points and
+# the phone then take up where they were. One that is still off refuses, which is fine.
+setsid sh -c 'rfkill event | while read -r event; do
+  case $event in *" op 2 soft 0 "*) ;; *) continue ;; esac
+  printf "link set wlan%s up\n" 1 2 3 5 6 | ip -n f1sim -force -batch -
+  ip -n f1phone link set wlan4 up
+done' >/dev/null 2>&1 &
 # The tap that sees every frame of the simulated air.
 ip link set hwsim0 up
