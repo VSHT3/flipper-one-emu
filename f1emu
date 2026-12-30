@@ -78,9 +78,12 @@ TOOLS = {
     "ssh": "openssh",
     "ssh-keygen": "openssh",
 }
+# Flipper OS renamed these profiles in December 2026: {the name before: the name since}.
+# Either is understood on every build (`profile_name()`).
+RENAMED_PROFILES = {"Minimal": "Basic", "Desktop": "Desktop-Computer"}
 DEFAULTS = {
     "variant": "flipper-one",
-    "profile": "Minimal",
+    "profile": "Basic",
     "memory": 4096,
     "cpus": min(8, os.cpu_count() or 1),
     "port": 8899,
@@ -335,11 +338,28 @@ def fetch(number=None, variant=None, keep=False):
     return meta | {"dir": str(build_dir)}
 
 
+def profile_name(meta, asked):
+    """What a build calls the profile asked for, which may be its name in older or newer builds, or on the device's screen.
+
+    A profile the build has under the very name asked for always wins.
+    """
+    have = {e["profile"].lower(): e["profile"] for e in meta["entries"]}
+    # The device writes "Desktop Computer" and "TV Media Box".
+    wanted = asked.replace(" ", "-").lower()
+    renamed = {a.lower(): b.lower() for old, new in RENAMED_PROFILES.items() for a, b in ((old, new), (new, old))}
+    for name in (wanted, renamed.get(wanted)):
+        if name in have:
+            return have[name]
+    if wanted == "no-graphics":
+        raise Fail(f"build {meta['name']} has no profile '{asked}' any more; Flipper's replacement is the Basic profile with "
+                   "Video Out set to Off in the device's settings. In the emulator `f1emu start --profile Basic` "
+                   "without --video has no video output either")
+    raise Fail(f"build {meta['name']} has no profile '{asked}'; it has: {', '.join(sorted(have.values()))}")
+
+
 def pick_entry(meta, profile, kernel):
-    names = sorted({e["profile"] for e in meta["entries"]})
-    wanted = [e for e in meta["entries"] if e["profile"].lower() == profile.lower()]
-    if not wanted:
-        raise Fail(f"build {meta['name']} has no profile '{profile}'; it has: {', '.join(names)}")
+    profile = profile_name(meta, profile)
+    wanted = [e for e in meta["entries"] if e["profile"] == profile]
     if kernel:
         wanted = [e for e in wanted if kernel in e["version"]]
         if not wanted:
@@ -862,7 +882,7 @@ class MenuTerminal(threading.Thread):
         """Stop the emulator when the menu can do no more: it does not draw its terminal again after a start."""
         why = (f"the boot menu did not start {self.booting or 'that profile'}: {self.refused.removeprefix('Error: ')}. In the emulator it "
                f"starts the profiles that boot with the board's plain device tree; one with a tree of its own, as "
-               f"No-Graphics has, starts with `f1emu start --profile NAME`" if self.refused
+               f"No-Graphics of older builds has, starts with `f1emu start --profile NAME`" if self.refused
                else "left the boot menu; the emulator was stopped" if self.left else None)
         if why:
             proc.terminate()
@@ -1193,7 +1213,7 @@ def cmd_start(a):
     if resume:
         other = [flag for flag, given in (("--memory", a.memory), ("--cpus", a.cpus), ("--append", a.append),
                                           ("--qemu-arg", a.qemu_arg), ("--kernel", a.kernel), ("--ephemeral", a.ephemeral),
-                                          ("--no-network", a.no_network), ("--profile", profile != state["profile"]),
+                                          ("--no-network", a.no_network), ("--profile", entry["profile"] != state["profile"]),
                                           ("--sd", sd != was.get("sd")), ("--nvme", nvme != was.get("nvme")),
                                           ("--boot-menu", a.boot_menu)) if given]
         if other or state["suspended"] != qemu_version():
@@ -1227,7 +1247,7 @@ def cmd_start(a):
     else:
         say(("Resuming" if resume else "Starting") + f" Flipper OS build {meta['name']}, profile {entry['profile']}, kernel {entry['version']}")
         menu = None
-        if entry["profile"] in ("Desktop", "TV-Media-Box") and not a.video:
+        if RENAMED_PROFILES.get(entry["profile"], entry["profile"]) in ("Desktop-Computer", "TV-Media-Box") and not a.video:
             warn("this profile's desktop is on the video output; turn it on with --video or in the remote view")
     inst.ssh_hangup()
     while True:
@@ -1402,7 +1422,7 @@ def cmd_status(a):
     for inst in instances:
         s = inst.state
         up = inst.running()
-        line = f"{inst.name:12} {'running' if up else 'suspended' if s.get('suspended') else 'stopped':9} build {s['build']:6} {s['profile']:12}"
+        line = f"{inst.name:12} {'running' if up else 'suspended' if s.get('suspended') else 'stopped':9} build {s['build']:6} {s['profile']:16}"
         if up:
             line += f" {inst.view_url()}  ssh :{s['ssh_port']}" + ("  (ephemeral)" if s.get("ephemeral") else "")
         elif inst.disk.exists():
@@ -1904,7 +1924,7 @@ def cmd_profiles(a):
     if not builds:
         raise Fail("that build is not downloaded; see `f1emu builds`")
     for e in builds[-1]["entries"]:
-        print(f"{e['profile']:14} kernel {e['version']:28} {'' if e['bootable'] else 'cannot boot in QEMU (no virtio)'}")
+        print(f"{e['profile']:16} kernel {e['version']:28} {'' if e['bootable'] else 'cannot boot in QEMU (no virtio)'}")
     return builds[-1]["entries"]
 
 
@@ -1948,7 +1968,8 @@ def cmd_desktop(a):
     icon = DATA / "icon.png"
     if not icon.exists() and (builds := local_builds()):
         with tempfile.TemporaryDirectory(dir=builds[-1]["dir"]) as tmp:
-            picture, = read_from_image(builds[-1], "Minimal", ["/usr/share/flipctl/assets/remote/device.png"], tmp)
+            picture, = read_from_image(builds[-1], profile_name(builds[-1], DEFAULTS["profile"]),
+                                       ["/usr/share/flipctl/assets/remote/device.png"], tmp)
             shutil.copy(picture, icon)
     me = Path(__file__).resolve()
     entry.write_text("[Desktop Entry]\nType=Application\nName=Flipper One Emulator\n"
@@ -3628,7 +3649,9 @@ def main():
     s = add("start", cmd_start, "boot Flipper OS (downloads the newest build on first use)")
     s.add_argument("--build", help="build number, e.g. 2494 (default: newest downloaded, else newest online)")
     s.add_argument("--variant", help=f"board image to use (default: {DEFAULTS['variant']})")
-    s.add_argument("--profile", help="OS profile: Minimal, Desktop, Router, TV-Media-Box, No-Graphics")
+    s.add_argument("--profile", help="OS profile: Basic, Desktop-Computer, Router, TV-Media-Box (default: "
+                   f"{DEFAULTS['profile']}). Older builds call the first two Minimal and Desktop, and have No-Graphics too; "
+                   "either name of those two works on every build")
     s.add_argument("--kernel", help="pick a kernel whose version contains this text")
     s.add_argument("--boot-menu", action="store_true", help="start with the device's boot menu, drawn in this terminal, "
                    "and boot the profile chosen there; it is the instance's profile from then on")

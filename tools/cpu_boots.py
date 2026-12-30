@@ -45,7 +45,7 @@ def kernel_symbols(build, kernel):
     meta = next(b for b in f1.local_builds() if b["name"] == build)
     try:
         with tempfile.TemporaryDirectory(dir=meta["dir"]) as tmp:
-            found, = f1.read_from_image(meta, "Minimal", [f"/usr/lib/modules/{kernel}/System.map"], tmp)
+            found, = f1.read_from_image(meta, f1.profile_name(meta, f1.DEFAULTS["profile"]), [f"/usr/lib/modules/{kernel}/System.map"], tmp)
             rows = [line.split() for line in found.read_text().splitlines()]
     except f1.Fail as e:
         print(f"no symbols: {e}")
