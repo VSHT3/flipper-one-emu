@@ -3205,28 +3205,67 @@ def cmd_viewer(a):
             else:
                 self.send_error(404)
 
+        def from_page(self):
+            """Whether this request can come from the page itself; answered with 403 here if not."""
+            # The page's own requests come from this address. Anything else is
+            # another website open in the same browser, reaching for the emulator.
+            origin, host = self.headers.get("Origin"), self.headers.get("Host")
+            try:
+                ours = not origin or urllib.parse.urlsplit(origin).netloc == host
+                # A website can also point a name of its own at 127.0.0.1 and so pass
+                # the test above. Without a password only an address or `localhost`
+                # is taken as this page's name; these routes reach a root shell and
+                # the device's buttons.
+                name = urllib.parse.urlsplit("//" + (host or "")).hostname or ""
+                if ours and not auth and name != "localhost":
+                    ipaddress.ip_address(name)
+            except ValueError:
+                ours = False
+            if not ours:
+                self.send_error(403)
+            return ours
+
+        def pass_socket(self, upstream, res):
+            """Carry the WebSocket the device just accepted, until the browser or the device closes it."""
+            browser, device = self.connection, upstream.sock
+            # Nobody typing is no reason to hang up. A browser that vanished without a word,
+            # or stopped taking what is sent, is: the device sends something every second,
+            # and the kernel gives the connection up once that lies undelivered for a minute.
+            browser.settimeout(None)
+            device.settimeout(None)
+            browser.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 60000)
+
+            def copy(source, to):
+                # `source` is the reader the request or the answer came through: what it
+                # has read past the headers already goes first.
+                try:
+                    while data := source.read1(65536):
+                        to.sendall(data)
+                except OSError:
+                    pass
+                # One side is over, so both are. This also wakes the other copy.
+                for end in (browser, device):
+                    with contextlib.suppress(OSError):
+                        end.shutdown(socket.SHUT_RDWR)
+
+            # Written out here for the same reason as in `terminal()`.
+            head = "".join(f"{name}: {value}\r\n" for name, value in res.getheaders())
+            browser.sendall(f"HTTP/1.1 101 Switching Protocols\r\n{head}\r\n".encode("latin-1"))
+            keys = threading.Thread(target=copy, args=(self.rfile, device), daemon=True)
+            keys.start()
+            copy(res.fp, browser)
+            keys.join()
+
         def relay(self):
             path = self.path.split("?")[0]
             if auth and not self.admitted(path):
                 return
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or None
-            if path.startswith("/f1emu/") or path == "/favicon.ico":
-                # The page's own requests come from this address. Anything else is
-                # another website open in the same browser, reaching for the emulator.
-                origin = self.headers.get("Origin")
-                if origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
-                    self.send_error(403)
-                    return
-                # A website can also point a name of its own at 127.0.0.1 and so pass
-                # the test above. Without a password only an address or `localhost`
-                # is taken as this page's name; these routes reach a root shell.
-                name = urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
-                if not auth and name != "localhost":
-                    try:
-                        ipaddress.ip_address(name)
-                    except ValueError:
-                        self.send_error(403)
-                        return
+            own = path.startswith("/f1emu/") or path == "/favicon.ico"
+            # `/ws` is the device's own route, but what comes in there presses its buttons.
+            if (own or path == "/ws") and not self.from_page():
+                return
+            if own:
                 try:
                     self.own(path, body)
                 except Fail as e:
@@ -3241,8 +3280,18 @@ def cmd_viewer(a):
             upstream = http_client.HTTPConnection("127.0.0.1", state["guest_port"], timeout=120)
             try:
                 headers = {k: v for k, v in self.headers.items() if k.lower() in ("content-type", "accept")}
+                # The device's page since build 2538: frames and keys share one WebSocket.
+                if path == "/ws" and (self.headers.get("Upgrade") or "").lower() == "websocket":
+                    # The device compares Origin with Host as well. It gets the two that
+                    # `from_page()` has just let through; any other route goes without them.
+                    headers |= {k: v for k, v in self.headers.items()
+                                if k.lower() in ("host", "origin") or k.lower().startswith("sec-websocket-")}
+                    headers |= {"Upgrade": "websocket", "Connection": "Upgrade"}
                 upstream.request(self.command, self.path, body, headers)
                 res = upstream.getresponse()
+                if res.status == 101:
+                    self.pass_socket(upstream, res)
+                    return
                 self.send_response(res.status)
                 for name in ("Content-Type", "Cache-Control"):
                     if res.getheader(name):
