@@ -1467,7 +1467,7 @@ def cmd_copy(a):
     sources, dest = (a.paths[:-1], a.paths[-1]) if len(a.paths) > 1 else (a.paths, None)
     if a.cmd == "push":
         if not dest:
-            inst.ssh("mkdir -p Files")      # a new device has no such folder yet
+            inst.ssh("mkdir -p -m 755 Files")      # a new device has no such folder yet
         args = [*sources, f"{target}:{dest or 'Files/'}"]
     else:
         args = [*(f"{target}:{p}" for p in sources), dest or "."]
@@ -1773,7 +1773,8 @@ def app_add(inst, path):
     if not os.path.isfile(path):
         raise Fail(f"{path} is not a file")
     file = os.path.basename(path)
-    inst.ssh("mkdir -p Apps")       # there from the first installed app on, not before
+    # There from the first installed app on, not before. The mode is the OS installer's: this shell's umask is laxer.
+    inst.ssh("mkdir -p -m 755 Apps")
     base, target = inst.ssh_base("scp")
     run(base + [path, f"{target}:Apps/"], capture_output=False)
     if file.endswith(".AppImage"):
@@ -3599,7 +3600,7 @@ def cmd_upgrade(a):
     base, where = inst.ssh_base()
     say("Copying ~/Files and ~/Apps out")
     with open(kept, "wb") as tar:
-        saved = subprocess.run(base + [where, "cd ~ && mkdir -p Files Apps && tar -cf - Files Apps"], stdout=tar, stderr=subprocess.PIPE)
+        saved = subprocess.run(base + [where, "cd ~ && mkdir -p -m 755 Files Apps && tar -cf - Files Apps"], stdout=tar, stderr=subprocess.PIPE)
     if saved.returncode:
         kept.unlink()
         raise Fail(f"could not copy the files out, nothing was changed: {saved.stderr.decode().strip()[-300:]}")
