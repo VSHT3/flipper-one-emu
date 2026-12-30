@@ -1776,6 +1776,8 @@ def app_add(inst, path):
     inst.ssh("mkdir -p Apps")       # there from the first installed app on, not before
     base, target = inst.ssh_base("scp")
     run(base + [path, f"{target}:Apps/"], capture_output=False)
+    if file.endswith(".AppImage"):
+        inst.ssh(f"chmod +x Apps/{shlex.quote(file)}")      # a downloaded one is not, and would exit at once
     say(f"{file} copied to the device's Apps folder")
     apps = app_catalogue(inst)
     key = app_key(file)
@@ -1817,6 +1819,8 @@ def app_run(inst, app):
             # The answer only says to look at the panel; the log has the reason.
             why = next((line.split(app["name"], 1)[1].strip() for line in reversed(flipctl_log(inst, 20))
                         if re.match(rf"app\s+{re.escape(app['name'])} (?!opened)", line)), done.stderr.strip())
+            if "runtime" in why and app.get("runtime") in RUNTIMES:
+                why += f"; `f1emu apps install '{RUNTIMES[app['runtime']]}'` gets it"
             raise Fail(f"{app['name']} did not start: {why}")
     return app_ask(inst, "run", app)
 
