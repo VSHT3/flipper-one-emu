@@ -761,9 +761,11 @@ def qemu_command(inst, meta, entry, boot, opts):
         cmd += ["-drive", f"if=none,file={inst.dir / 'sd.qcow2'},format=qcow2,id=sd0",
                 "-device", "sdhci-pci", "-device", "sd-card,drive=sd0"]
     if opts["nvme"]:
-        # The M.2 slot is one lane of PCIe 2.1: a port that says so, with the drive behind it.
+        # A PCIe port with the drive behind it, as the M.2 slot is. The port keeps QEMU's
+        # speed and width: their properties changed names in QEMU 11.2, and the link the
+        # OS reports for the drive, one lane at 2.5 GT/s, is the drive's own either way.
         cmd += ["-drive", f"if=none,file={inst.dir / 'nvme.qcow2'},format=qcow2,id=nvme0,discard=unmap",
-                "-device", "pcie-root-port,id=m2,chassis=1,hotplug=off,x-speed=5,x-width=1",
+                "-device", "pcie-root-port,id=m2,chassis=1,hotplug=off",
                 "-device", "nvme,bus=m2,drive=nvme0,serial=f1emu"]
     # The stand-in for the HDMI port: a second screen, with a keyboard and a
     # pointer. Always there, as the port is, and dark until `video_on()` gives
