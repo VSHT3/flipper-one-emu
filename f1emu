@@ -507,7 +507,13 @@ class Instance:
 
     def url(self, path=""):
         """The device's own web server, as forwarded by QEMU: what the commands talk to."""
-        return f"http://127.0.0.1:{self.state.get('guest_port', self.state['port'])}/{path}"
+        return "http://%s:%d/%s" % (*self.guest_address(), path)
+
+    def guest_address(self):
+        """Where QEMU forwards to that web server, see `guest_forward()`."""
+        state = self.state
+        # An instance started by an older f1emu has none written down: it is on 127.0.0.1.
+        return state.get("guest_host", "127.0.0.1"), state.get("guest_port", state["port"])
 
     def view_url(self, path=""):
         """The address a person opens: the view proxy, which sharpens the panel."""
@@ -624,6 +630,21 @@ def free_port(host, wanted, taken=()):
             except OSError:
                 continue
     raise Fail(f"no free port near {wanted}")
+
+
+def guest_forward(taken):
+    """An address and a port on this PC for the device's own web server, new for every start.
+
+    That server takes key presses, installs apps and updates the OS for whoever asks,
+    and does not look at which website a request comes from. The view proxy does, but a
+    website could go around it, straight to QEMU's forward. It cannot be told that this
+    is where to go, and must not be able to find out: at 127.0.0.1 it could try all the
+    ports. Every address in 127.0.0.0/8 is this PC, so the forward gets one of those by
+    chance: with the port about 2^40 places to look, too many to try. A Unix socket would
+    do as well, but only new versions of QEMU forward from one.
+    """
+    host = "127." + ".".join(str(1 + secrets.randbelow(254)) for _ in range(3))
+    return host, free_port(host, 1024 + secrets.randbelow(64000), taken)
 
 
 def ssh_public_key():
@@ -752,7 +773,8 @@ def qemu_command(inst, meta, entry, boot, opts):
         start, initrd, console = ("console=tty0 console=ttyFIQ0", inst.dir / "boot-menu.initrd",
                                   f"socket,id=con0,path={inst.dir / 'console.sock'},server=on,wait=off,logfile={inst.console}")
     append = f"{start} console=hvc0 {quirks}{credentials(ssh_public_key())} {opts['append']}".strip()
-    forwards = [f"hostfwd=tcp:127.0.0.1:{opts['guest_port']}-:8899", f"hostfwd=tcp:127.0.0.1:{opts['ssh_port']}-:22"]
+    forwards = [f"hostfwd=tcp:{opts['guest_host']}:{opts['guest_port']}-:8899",
+                f"hostfwd=tcp:127.0.0.1:{opts['ssh_port']}-:22"]
     for spec in opts["forward"]:
         m = re.fullmatch(r"(\d+):(\d+)(/udp)?", spec)
         if not m:
@@ -1199,9 +1221,9 @@ def cmd_start(a):
     listen = a.listen or conf["listen"]
     port = free_port(listen, a.port or conf["port"], taken)
     ssh_port = free_port("127.0.0.1", a.ssh_port or conf["ssh_port"], taken | {port})
+    guest_host, guest_port = guest_forward(taken | {port, ssh_port})
     opts = {
-        "listen": listen, "port": port, "ssh_port": ssh_port,
-        "guest_port": free_port("127.0.0.1", port + 10000 if port < 55000 else 18899, taken | {port, ssh_port}),
+        "listen": listen, "port": port, "ssh_port": ssh_port, "guest_host": guest_host, "guest_port": guest_port,
         "memory": a.memory or conf["memory"], "cpus": a.cpus or conf["cpus"],
         "append": a.append or "", "forward": a.forward, "network": not a.no_network,
         "ephemeral": a.ephemeral, "display": a.display, "qemu_arg": a.qemu_arg, "sd": sd, "nvme": nvme,
@@ -1225,8 +1247,9 @@ def cmd_start(a):
         else:
             opts |= state["machine"]
     inst.save(build=meta["name"], variant=meta["variant"], profile=entry["profile"], kernel=entry["version"],
-              port=opts["port"], ssh_port=opts["ssh_port"], guest_port=opts["guest_port"], listen=listen,
-              ephemeral=a.ephemeral, start_args=public_args(a.start_args, a.password), ended=None,
+              port=opts["port"], ssh_port=opts["ssh_port"], guest_host=opts["guest_host"],
+              guest_port=opts["guest_port"], listen=listen, ephemeral=a.ephemeral,
+              start_args=public_args(a.start_args, a.password), ended=None,
               machine={key: opts[key] for key in ("memory", "cpus", "append", "network", "qemu_arg", "sd", "nvme")})
     if opts["boot_menu"]:
         boot_menu_initrd(inst, meta, entry)
@@ -3227,28 +3250,70 @@ def cmd_viewer(a):
             else:
                 self.send_error(404)
 
+        def from_page(self, acts):
+            """Whether this request can come from the page itself; answered with 403 here if
+            not. `acts` says that it does more than read, so its Origin counts too."""
+            # The page's own requests come from this address. Anything else is
+            # another website open in the same browser, reaching for the emulator.
+            # A request without an Origin is curl's or a script's.
+            origin, host = self.headers.get("Origin"), self.headers.get("Host")
+            try:
+                ours = not (acts and origin) or urllib.parse.urlsplit(origin).netloc == host
+                # A website can also point a name of its own at 127.0.0.1 and so pass
+                # the test above. Without a password only an address or `localhost`
+                # is taken as this page's name; behind it are a root shell and the
+                # device's screen and buttons.
+                name = urllib.parse.urlsplit("//" + (host or "")).hostname or ""
+                if ours and not auth and name != "localhost":
+                    ipaddress.ip_address(name)
+            except ValueError:
+                ours = False
+            if not ours:
+                self.send_error(403)
+            return ours
+
+        def pass_socket(self, upstream, res):
+            """Carry the WebSocket the device just accepted, until the browser or the device closes it."""
+            browser, device = self.connection, upstream.sock
+            # Nobody typing is no reason to hang up. A browser that vanished without a word,
+            # or stopped taking what is sent, is: the device sends something every second,
+            # and the kernel gives the connection up once that lies undelivered for a minute.
+            browser.settimeout(None)
+            device.settimeout(None)
+            browser.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 60000)
+
+            def copy(source, to):
+                # `source` is the reader the request or the answer came through: what it
+                # has read past the headers already goes first.
+                try:
+                    while data := source.read1(65536):
+                        to.sendall(data)
+                except OSError:
+                    pass
+                # One side is over, so both are. This also wakes the other copy.
+                for end in (browser, device):
+                    with contextlib.suppress(OSError):
+                        end.shutdown(socket.SHUT_RDWR)
+
+            # Written out here for the same reason as in `terminal()`.
+            head = "".join(f"{name}: {value}\r\n" for name, value in res.getheaders())
+            browser.sendall(f"HTTP/1.1 101 Switching Protocols\r\n{head}\r\n".encode("latin-1"))
+            keys = threading.Thread(target=copy, args=(self.rfile, device), daemon=True)
+            keys.start()
+            copy(res.fp, browser)
+            keys.join()
+
         def relay(self):
             path = self.path.split("?")[0]
             if auth and not self.admitted(path):
                 return
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or None
-            if path.startswith("/f1emu/") or path == "/favicon.ico":
-                # The page's own requests come from this address. Anything else is
-                # another website open in the same browser, reaching for the emulator.
-                origin = self.headers.get("Origin")
-                if origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
-                    self.send_error(403)
-                    return
-                # A website can also point a name of its own at 127.0.0.1 and so pass
-                # the test above. Without a password only an address or `localhost`
-                # is taken as this page's name; these routes reach a root shell.
-                name = urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
-                if not auth and name != "localhost":
-                    try:
-                        ipaddress.ip_address(name)
-                    except ValueError:
-                        self.send_error(403)
-                        return
+            own = path.startswith("/f1emu/") or path == "/favicon.ico"
+            # The device's own routes act as well: a POST presses its buttons, installs an app
+            # or updates the OS, and `/ws` takes key presses. The device checks only `/ws`.
+            if not self.from_page(own or path == "/ws" or self.command not in ("GET", "HEAD")):
+                return
+            if own:
                 try:
                     self.own(path, body)
                 except Fail as e:
@@ -3260,11 +3325,21 @@ def cmd_viewer(a):
                 except OSError:
                     pass
                 return
-            upstream = http_client.HTTPConnection("127.0.0.1", state["guest_port"], timeout=120)
+            upstream = http_client.HTTPConnection(*inst.guest_address(), timeout=120)
             try:
                 headers = {k: v for k, v in self.headers.items() if k.lower() in ("content-type", "accept")}
+                # The device's page since build 2538: frames and keys share one WebSocket.
+                if path == "/ws" and (self.headers.get("Upgrade") or "").lower() == "websocket":
+                    # The device compares Origin with Host as well. It gets the two that
+                    # `from_page()` has just let through; any other route goes without them.
+                    headers |= {k: v for k, v in self.headers.items()
+                                if k.lower() in ("host", "origin") or k.lower().startswith("sec-websocket-")}
+                    headers |= {"Upgrade": "websocket", "Connection": "Upgrade"}
                 upstream.request(self.command, self.path, body, headers)
                 res = upstream.getresponse()
+                if res.status == 101:
+                    self.pass_socket(upstream, res)
+                    return
                 self.send_response(res.status)
                 for name in ("Content-Type", "Cache-Control"):
                     if res.getheader(name):

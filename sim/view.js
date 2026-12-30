@@ -638,7 +638,7 @@
       // No LEDs in the guest (a kernel without the LED driver, or simulators
       // built by an older f1emu): the lamps follow the ports as flipctl drives
       // them. Each is lit while its port has a link, in these colours, and
-      // breathes until the port has an address (net_leds.rs in flipctl-slint;
+      // breathes until the port has an address (net_leds.rs in flipctl;
       // builds up to 2495 had the OS light them steadily with
       // 99-network-leds.rules). LINK is held dark.
       const port = (name, lit, color) => net(name, lit && color, lit && !state.addressed[name]);
