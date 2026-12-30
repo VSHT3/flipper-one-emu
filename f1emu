@@ -3205,17 +3205,19 @@ def cmd_viewer(a):
             else:
                 self.send_error(404)
 
-        def from_page(self):
-            """Whether this request can come from the page itself; answered with 403 here if not."""
+        def from_page(self, acts):
+            """Whether this request can come from the page itself; answered with 403 here if
+            not. `acts` says that it does more than read, so its Origin counts too."""
             # The page's own requests come from this address. Anything else is
             # another website open in the same browser, reaching for the emulator.
+            # A request without an Origin is curl's or a script's.
             origin, host = self.headers.get("Origin"), self.headers.get("Host")
             try:
-                ours = not origin or urllib.parse.urlsplit(origin).netloc == host
+                ours = not (acts and origin) or urllib.parse.urlsplit(origin).netloc == host
                 # A website can also point a name of its own at 127.0.0.1 and so pass
                 # the test above. Without a password only an address or `localhost`
-                # is taken as this page's name; these routes reach a root shell and
-                # the device's buttons.
+                # is taken as this page's name; behind it are a root shell and the
+                # device's screen and buttons.
                 name = urllib.parse.urlsplit("//" + (host or "")).hostname or ""
                 if ours and not auth and name != "localhost":
                     ipaddress.ip_address(name)
@@ -3262,8 +3264,9 @@ def cmd_viewer(a):
                 return
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or None
             own = path.startswith("/f1emu/") or path == "/favicon.ico"
-            # `/ws` is the device's own route, but what comes in there presses its buttons.
-            if (own or path == "/ws") and not self.from_page():
+            # The device's own routes act as well: a POST presses its buttons, installs an app
+            # or updates the OS, and `/ws` takes key presses. The device checks only `/ws`.
+            if not self.from_page(own or path == "/ws" or self.command not in ("GET", "HEAD")):
                 return
             if own:
                 try:
