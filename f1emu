@@ -1987,6 +1987,15 @@ STORAGE_MODULES = ("pci-host-generic", "f1emu_sdhci")
 # The simulators' place in the guest. A tmpfs of its own: /run is mounted noexec, and the
 # modem stand-ins have to be executable.
 SIM_MOUNT = "mountpoint -q /run/f1emu || { mkdir -p /run/f1emu && mount -t tmpfs -o exec,mode=755 tmpfs /run/f1emu; }"
+# The device's metadata partition, 4 MiB beside the root file system, which `fetch` leaves
+# behind with the rest of the image. Since December 2026 flipctl keeps the LED brightness
+# there (`flipmeta`), and without one neither sets nor saves it. An empty one on a loop
+# device does: flipmeta finds it by its GPT type.
+SIM_METADATA = """{ ! command -v flipmeta || lsblk -rno PARTTYPE | grep -q 8da63339-0007-60c0-c436-083ac8230908 || {
+mkdir -p /run/f1emu/repart &&
+printf '[Partition]\\nType=8da63339-0007-60c0-c436-083ac8230908\\nLabel=metadata\\nSizeMinBytes=4M\\nSizeMaxBytes=4M\\n' > /run/f1emu/repart/metadata.conf &&
+systemd-repart --empty=create --size=auto --definitions=/run/f1emu/repart --dry-run=no /run/f1emu/metadata.img &&
+losetup -P -f /run/f1emu/metadata.img; } || echo 'f1emu: no metadata partition' | logger -t f1emu; } >/dev/null 2>&1"""
 SIM_DEFAULT = ("wifi", "battery", "modem", "bluetooth")
 USB_STATES = {
     # What is in USB-C1: (mains, usb, battery status, battery current in µA; negative drains).
@@ -2235,7 +2244,8 @@ def sim_on(inst, kinds):
     if "battery" in kinds and "test_power" not in loaded:
         steps.append("insmod /run/f1emu/test_power.ko battery_voltage=7700000 battery_current=-125000 && "
                      "echo discharging > /sys/module/test_power/parameters/battery_status && "
-                     "echo off > /sys/module/test_power/parameters/ac_online && echo none > /run/f1emu/cable && "
+                     "echo off > /sys/module/test_power/parameters/ac_online && "
+                     "echo off > /sys/module/test_power/parameters/usb_online && echo none > /run/f1emu/cable && "
                      "echo -125000 > /run/f1emu/cable_current && " + battery_clock(1))
         restart = True
     if "modem" in kinds and "wwan_hwsim" not in loaded:
@@ -2264,7 +2274,7 @@ def sim_on(inst, kinds):
         # to be done before flipctl starts and opens them. Builds up to 2495 light the LEDs
         # from a udev rule that runs when a port appears, which was before there were LEDs:
         # the ports are announced again.
-        steps.append("modprobe rfkill && insmod /run/f1emu/f1emu_sim.ko mcu=1 && "
+        steps.append(SIM_METADATA + " && modprobe rfkill && insmod /run/f1emu/f1emu_sim.ko mcu=1 && "
                      "{ if [ -e /sys/module/f1emu_sim/parameters/ext_in ] && [ -x /usr/local/bin/ext-gpio.sh ]; "
                      "then /usr/local/bin/ext-gpio.sh || true; fi; } && udevadm settle && "
                      "{ [ ! -e /etc/udev/rules.d/99-network-leds.rules ] || [ ! -e /sys/class/leds/flipper-one:rgb:eth0 ] || "

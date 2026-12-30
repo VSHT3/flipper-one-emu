@@ -6,7 +6,11 @@ On the device they come from the MCU's input driver
 makes the same three devices with uinput: same names, phys, bus, keys, axes
 and switches. flipctl finds them by name, grabs the buttons and reads them as
 it does on the device; an app that wants the pad opens it itself. Nothing of
-flipctl reads the headset's (build 2511); it is there for what does.
+flipctl reads the headset's (builds 2511 and 2538); it is there for what does.
+
+Kernels since late December 2026 leave the headset to a driver of the sound
+card (sound/soc/codecs/flipper-one-headset.c): the same switches and keys, on
+an input device that ALSA makes and names. Those builds get that one.
 
 `input daemon` creates the devices and then takes one command a connection
 on a socket; anything else is sent to it as a command:
@@ -29,6 +33,7 @@ device's driver takes (FF_PERIODIC with an FF_CUSTOM waveform), so a pretend
 motor would fail every play.
 """
 import fcntl
+import glob
 import os
 import socket
 import struct
@@ -44,6 +49,8 @@ ABS_X, ABS_Y, ABS_PRESSURE = 0, 1, 0x18
 BTN_TOOL_FINGER, BTN_TOUCH = 0x145, 0x14a
 INPUT_PROP_POINTER = 0
 BUS_I2C = 0x18
+# Where the kernel has its headset jack driver, on a build whose sound card has the jack.
+JACK_DRIVER = f"/lib/modules/{os.uname().release}/kernel/sound/soc/codecs/snd-soc-flipper-one-headset.ko*"
 
 # The names flipctl and `f1emu press` use, with the key codes the driver sends for them.
 KEYS = {"up": 103, "down": 108, "left": 105, "right": 106, "ok": 28, "back": 14, "appsw": 15, "ptt": 30,
@@ -85,7 +92,7 @@ class Refused(Exception):
 
 class Device:
     """One uinput device. It lives as long as this process keeps the file open."""
-    def __init__(self, name, phys, keys, axes=None, props=(), switches=()):
+    def __init__(self, name, phys, keys, axes=None, props=(), switches=(), bus=BUS_I2C):
         self.name = name
         self.fd = os.open("/dev/uinput", os.O_WRONLY)
         fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
@@ -99,7 +106,7 @@ class Device:
                 fcntl.ioctl(self.fd, UI_SET_SWBIT, switch)
         fcntl.ioctl(self.fd, UI_SET_PHYS, phys.encode() + b"\0")
         # The driver sets the bus and nothing else: vendor, product and version are 0.
-        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack("4H80sI", BUS_I2C, 0, 0, 0, name.encode(), 0))
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack("4H80sI", bus, 0, 0, 0, name.encode(), 0))
         if axes:
             fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_ABS)
             for axis, most in axes.items():
@@ -149,8 +156,11 @@ class Board:
         self.buttons = Device("Flipper One Buttons", "flipper-one-input/input0", KEYS.values())
         self.pad = Device("Flipper One Touchpad", "flipper-one-input/input1", (BTN_TOUCH, BTN_TOOL_FINGER),
                           {ABS_X: PAD_W, ABS_Y: PAD_H, ABS_PRESSURE: PAD_PRESSURE}, (INPUT_PROP_POINTER,))
-        self.headset = Device("Flipper One Headset", "flipper-one-input/input2", HEADSET_KEYS.values(),
-                              switches=(SW_HEADPHONE_INSERT, SW_MICROPHONE_INSERT))
+        # ALSA puts the card's name before the jack's, and says nothing of the bus.
+        name, phys, bus = (("Flipper One NAU8822 flipper-one-headset-jack", "ALSA", 0) if glob.glob(JACK_DRIVER)
+                           else ("Flipper One Headset", "flipper-one-input/input2", BUS_I2C))
+        self.headset = Device(name, phys, HEADSET_KEYS.values(),
+                              switches=(SW_HEADPHONE_INSERT, SW_MICROPHONE_INSERT), bus=bus)
         self.plug = "none"
         self.held = []
         self.finger = None
