@@ -711,7 +711,9 @@ def credentials(pubkey):
             b"[Service]\nEnvironment=XDG_SEAT=\n"
             b"Environment=WLR_RENDERER=pixman FLIPCTL_NO_GPU=1 SDL_RENDER_DRIVER=software LIBGL_ALWAYS_SOFTWARE=1\n"
             # Where `f1emu sim` puts its stand-ins for mmcli and friends; empty otherwise.
-            b"Environment=PATH=/run/f1emu/bin:/usr/local/bin:/usr/bin:/bin:/usr/games\n"),
+            b"Environment=PATH=/run/f1emu/bin:/usr/local/bin:/usr/bin:/bin:/usr/games\n"
+            # Each key goes into its log with the screen it met, which is what `screen_info()` asks by.
+            b"Environment=FLIPCTL_KEYLOG=1\n"),
     }
     return " ".join(f"systemd.set_credential_binary={name}:{base64.b64encode(value).decode()}"
                     for name, value in creds.items())
@@ -1546,6 +1548,8 @@ def cmd_copy(a):
     base, target = inst.ssh_base("scp", root=a.root)
     sources, dest = (a.paths[:-1], a.paths[-1]) if len(a.paths) > 1 else (a.paths, None)
     if a.cmd == "push":
+        if not dest:
+            inst.ssh("mkdir -p -m 755 Files")      # a new device has no such folder yet
         args = [*sources, f"{target}:{dest or 'Files/'}"]
     else:
         args = [*(f"{target}:{p}" for p in sources), dest or "."]
@@ -1826,36 +1830,105 @@ def cmd_screenshot(a):
     return {"path": os.path.abspath(a.path)}
 
 
+# What the catalogue calls the program each kind of script is run through.
+RUNTIMES = {"py": "Python Runtime", "js": "JavaScript Runtime"}
+
+
+def app_catalogue(inst):
+    apps = json.loads(http(inst.url("apps.json"), timeout=60))
+    if apps.get("error"):
+        warn(f"app catalogue: {apps['error']}")
+    return apps
+
+
+def app_ask(inst, action, app):
+    """Have the device's web page install, remove or run an app; what it said."""
+    body = {"path": app["path"]} if action == "install" else {"key": app["key"]}
+    answer = json.loads(http(inst.url(f"apps/{action}"), body, timeout=600))
+    if not answer.get("ok"):
+        raise Fail(f"{app['name']}: {answer.get('said', 'the device refused')}")
+    return answer.get("said", "done")
+
+
+def app_add(inst, path):
+    """Copy an app file into the device's Apps folder, and see to it that it can start."""
+    if not os.path.isfile(path):
+        raise Fail(f"{path} is not a file")
+    file = os.path.basename(path)
+    # There from the first installed app on, not before. The mode is the OS installer's: this shell's umask is laxer.
+    inst.ssh("mkdir -p -m 755 Apps")
+    base, target = inst.ssh_base("scp")
+    run(base + [path, f"{target}:Apps/"], capture_output=False)
+    if file.endswith(".AppImage"):
+        inst.ssh(f"chmod +x Apps/{shlex.quote(file)}")      # a downloaded one is not, and would exit at once
+    say(f"{file} copied to the device's Apps folder")
+    apps = app_catalogue(inst)
+    key = app_key(file)
+    app = next((x for x in apps["installed"] if x["key"] == key), None)
+    if not app:
+        warn(f"the device does not list {file}: it has no flipctl manifest (an app.toml in an AppImage, "
+             "a `# /// flipctl` block in a script)")
+        return
+    # Installing a script from the catalogue brings its runtime along; one of your own needs it as much.
+    runtime = RUNTIMES.get(app.get("runtime"))
+    if runtime and not any(x["name"] == runtime for x in apps["installed"]):
+        offer = next((x for x in apps["offered"] if x["name"] == runtime), None)
+        if offer:
+            say(app_ask(inst, "install", offer))
+        else:
+            warn(f"{app['name']} needs the {runtime}, which the catalogue does not offer now")
+
+
+def app_key(path):
+    """flipctl's name for an app file: its path below the Apps folder, without the endings."""
+    return re.sub(r"(\.fap)?\.\w+$", "", path).replace("/", "-")
+
+
+def app_run(inst, app):
+    """Start an app on the panel, or bring it to the front.
+
+    By `flipctl open`, which reads the Apps folder again and answers whether the
+    app starts. The web page's way says "starting" to anything, and does nothing
+    for an app copied in since flipctl last looked. It is left for a real
+    device, whose page may be all there is to reach, and for apps of the image.
+    """
+    if not isinstance(inst, Device):
+        files = inst.ssh("cd Apps 2>/dev/null && find . -type f -printf '%P\\n'; true").stdout.splitlines()
+        file = next((f for f in files if app_key(f) == app["key"]), None)
+        if file:
+            done = inst.ssh(f"flipctl open ~/Apps/{shlex.quote(file)}", timeout=60, check=False)
+            if done.returncode == 0:
+                return f"{app['name']} is starting" if "starting" in done.stderr else f"{app['name']} brought to the front"
+            # The answer only says to look at the panel; the log has the reason.
+            why = next((line.split(app["name"], 1)[1].strip() for line in reversed(flipctl_log(inst, 20))
+                        if re.match(rf"app\s+{re.escape(app['name'])} (?!opened)", line)), done.stderr.strip())
+            if "runtime" in why and app.get("runtime") in RUNTIMES:
+                why += f"; `f1emu apps install '{RUNTIMES[app['runtime']]}'` gets it"
+            raise Fail(f"{app['name']} did not start: {why}")
+    return app_ask(inst, "run", app)
+
+
 def cmd_apps(a):
     inst = subject(a)
     inst.require_running()
-    apps = json.loads(http(inst.url("apps.json")))
-    if apps.get("error"):
-        warn(f"app catalogue: {apps['error']}")
+    if a.action == "add":
+        return app_add(inst, a.app)
+    apps = app_catalogue(inst)
     if a.action == "list":
         for app in apps["installed"]:
-            print(f"installed  {app['name']}")
+            print(f"installed  {app['name']:28} {app.get('size', ''):>8}  {app.get('version', '')}".rstrip())
         for app in apps["offered"]:
-            if not app["installed"]:
-                print(f"available  {app['name']:28} {app['size']:>8}  {app['folder']}")
+            # Builds since December 2026 compare versions; to them an app with a newer one is not "installed".
+            if app.get("update"):
+                print(f"update     {app['name']:28} {app['size']:>8}  {app.get('from') or 'no version'} to {app['version']}")
+            elif not app["installed"]:
+                print(f"available  {app['name']:28} {app['size']:>8}  {app['folder']}".rstrip())
         return apps
-    if a.action == "add":
-        if not os.path.isfile(a.app):
-            raise Fail(f"{a.app} is not a file")
-        base, target = inst.ssh_base("scp")
-        run(base + [a.app, f"{target}:Apps/"], capture_output=False)
-        say(f"{os.path.basename(a.app)} copied to the device's Apps folder")
-        return
     pool = apps["offered"] if a.action == "install" else apps["installed"]
     matches = [x for x in pool if x["name"].lower() == a.app.lower()] or [x for x in pool if a.app.lower() in x["name"].lower()]
     if len(matches) != 1:
         raise Fail(f"'{a.app}' matches {len(matches)} apps: {', '.join(m['name'] for m in matches) or 'none'}")
-    app = matches[0]
-    body = {"path": app["path"]} if a.action == "install" else {"key": app["key"]}
-    answer = json.loads(http(inst.url(f"apps/{a.action}"), body, timeout=600))
-    if not answer.get("ok"):
-        raise Fail(f"{app['name']}: {answer.get('said', 'the device refused')}")
-    say(f"{app['name']}: {answer.get('said', 'done')}")
+    say(app_run(inst, matches[0]) if a.action == "run" else app_ask(inst, a.action, matches[0]))
 
 
 def cmd_audio(a):
@@ -3477,28 +3550,90 @@ def flipctl_log(inst, lines=400):
     return inst.ssh(f"sudo -n journalctl -b -t flipctl -o cat --no-pager -n {lines}").stdout.splitlines()
 
 
+# The lines of flipctl's log that say what it shows, and then, last, what it shows now.
+# For that it is sent a key's release without the press. With FLIPCTL_KEYLOG it logs every
+# key event with the screen or the app it met, and nothing in it or in its apps acts on
+# this one. A flipctl without that setting (a real device, an instance an older f1emu
+# started) is not sent any.
+SCREEN_ASK = r"""
+log() { sudo -n journalctl -b -t flipctl -o cat --no-pager "$@" 2>/dev/null; }
+log -n 1000 -g '^(app|menu|screen|detail|status|switcher|host|first frame|  handled on) ' | tac    # newest first, with both -n and -g
+sudo -n cat /proc/$(pgrep -xo flipctl)/environ 2>/dev/null | tr '\0' '\n' | grep -qx FLIPCTL_KEYLOG=1 || exit 0
+at=$(log -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
+curl -s -m 2 -o /dev/null -d '{"key":"power","down":false}' http://127.0.0.1:8899/input || exit 0
+for i in $(seq 20); do
+  now=$(log --after-cursor="$at" -g '^key +Power down=false ' | tail -n 1)
+  [ -z "$now" ] || { printf '%s\n' "$now"; break; }
+  sleep 0.05
+done
+exit 0
+"""
+
+
+# flipctl calls some screens one thing where it says that it opens them and another where
+# it says which one a key met. These are the first kind, for either.
+SCREEN_NAMES = {"manager": "app manager", "managerinfo": "app manager", "wifi": "wi-fi", "boot": "boot menu",
+                "textinput": "text input"}
+
+
+def screen_name(said, now=None):
+    """One name for a screen of flipctl's. `now` is what was shown last, which may say more: "app manager: NAME"."""
+    said = said.lower()
+    if said == "managerinfo" and now and now.startswith("app manager: "):
+        return now
+    return SCREEN_NAMES.get(said, said)
+
+
 def screen_info(inst):
-    """What the device shows, as far as flipctl says so in its own log.
+    """What the device shows, as far as flipctl says so.
 
     That is the name of the screen, the last menu entry opened and the app in
-    front. flipctl does not log the words it draws.
+    front. flipctl does not log the words it draws, nor every step back: where
+    it cannot be asked (SCREEN_ASK), a screen left with `back` is reported until
+    the next key.
     """
     info = {"screen": None, "menu": None, "app": None, "switcher": None, "stack": None, "status": None}
-    pid = None
-    for line in flipctl_log(inst):
-        if m := re.match(r"\s*handled on\s+screen=(\S+) switcher=(\S+) stack=(\d+)", line):
-            info.update(screen=m[1].lower(), switcher=m[2], stack=int(m[3]))
+    front, drawn = None, set()      # the app that has the panel; the apps that have a window
+    for line in inst.ssh(SCREEN_ASK).stdout.splitlines():
+        if line.startswith("first frame committed"):
+            # flipctl has just started, on its home screen and without apps.
+            info |= {"screen": "idle", "menu": None, "switcher": "closed", "stack": 1}
+            front, drawn = None, set()
+        elif m := re.match(r"\s*handled on\s+screen=(\S+) switcher=(\S+) stack=(\d+)", line):
+            info.update(screen=screen_name(m[1], info["screen"]), switcher=m[2], stack=int(m[3]))
         elif m := re.match(r"screen\s+(.+)", line):
-            info["screen"] = m[1].strip().lower()
-        elif m := re.match(r"menu\s+(.+)", line):
-            info["menu"] = m[1].strip()
-        elif m := re.match(r"app\s+(.+) placed on \S+ \(pid (\d+)\)", line):
-            info["app"], pid = m[1], m[2]
+            # "idle (esc)", and "app manager: NAME" for the page of one app.
+            info["screen"] = m[1].split(" (")[0].strip().lower()
+            if info["screen"] == "idle":
+                info.update(menu=None, stack=1)
+        elif m := re.match(r"menu\s+(back to )?(.+)", line):
+            # `stack` is how many menus deep it is, the main one included.
+            info.update(menu=m[2].strip(), stack=(info["stack"] or 1) + (-1 if m[1] else 1))
+        elif m := re.match(r"detail\s+(.+)", line):
+            info.update(screen="detail", menu=m[1].strip())
+        elif m := re.match(r"switcher\s+closing back to (\w+)", line):
+            info.update(screen=screen_name(m[1], info["screen"]), switcher="closed")
+        elif re.match(r"switcher\s+opened over", line):
+            info["switcher"] = "open"
+        elif re.match(r"host\s+the compositor died", line):
+            front, drawn = None, set()
+        elif m := re.match(r"app\s+(.+) started on \S+ at ", line) or re.match(r"app\s+front is (.+) \((?:already|opened|card)", line):
+            front = m[1]
+        elif m := re.match(r"app\s+(.+) placed on \S+ \(pid \d+\)", line):
+            drawn.add(m[1])
+        elif m := re.match(r"app\s+(.+?) (to the background|drew nothing in|exited|ended$|killed$)", line):
+            front = None if front == m[1] else front
+            if m[2] in ("exited", "ended", "killed"):
+                drawn.discard(m[1])
         elif m := re.match(r"status\s+(.+)", line):
             info["status"] = m[1].strip()
-    # The log says when an app came up, not when it went away.
-    if pid and inst.ssh(f"test -d /proc/{pid}", check=False).returncode:
-        info["app"] = None
+        elif m := re.match(r"key\s+Power down=false screen=(\w+) switcher=(\w+) front=", line):
+            info.update(screen=screen_name(m[1], info["screen"]), switcher="open" if m[2] == "true" else "closed")
+            front = None
+        elif m := re.match(r"key\s+Power down=false to (.+)", line):
+            front = m[1]
+    # An app that has the panel but no window yet shows nothing of itself.
+    info["app"] = front if front in drawn else None
     return info
 
 
@@ -3520,7 +3655,7 @@ def wait_for(inst, what, value=None, timeout=30):
         before = read_panel(inst)
         reached = lambda: read_panel(inst) != before
     elif what == "screen":
-        reached = lambda: screen_info(inst)["screen"] == value.lower()
+        reached = lambda: screen_info(inst)["screen"] == screen_name(value)
     else:
         reached = lambda: value.lower() in (screen_info(inst)["app"] or "").lower()
     while not reached():
@@ -3609,7 +3744,7 @@ def cmd_upgrade(a):
     base, where = inst.ssh_base()
     say("Copying ~/Files and ~/Apps out")
     with open(kept, "wb") as tar:
-        saved = subprocess.run(base + [where, "cd ~ && tar -cf - $(ls -d Files Apps 2>/dev/null)"], stdout=tar, stderr=subprocess.PIPE)
+        saved = subprocess.run(base + [where, "cd ~ && mkdir -p -m 755 Files Apps && tar -cf - Files Apps"], stdout=tar, stderr=subprocess.PIPE)
     if saved.returncode:
         kept.unlink()
         raise Fail(f"could not copy the files out, nothing was changed: {saved.stderr.decode().strip()[-300:]}")
