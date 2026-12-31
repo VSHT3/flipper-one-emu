@@ -62,6 +62,10 @@ What is left, most useful first within each section.
   build's kernel only. Older builds, 2511 included once a newer kernel is
   out, compile them locally. It only loads the simulators and reads `sim
   status`; it does not look at the device's screens.
+- Flipper force-pushes its kernel, so the source of an older build's kernel
+  disappears: GitHub answers 404 for those of 2494, 2495 and the 2511 in use
+  here. A change of the module key (`sim/build.sh`, `sim/f1emu_s*.c`) leaves
+  such a build without simulators unless its set was published before.
 - Older builds (2494, 2495): the simulators were not rebuilt for their
   kernels after the LED, GPIO and NetworkManager changes, and none was
   booted since. Check the lamps under the OS's `99-network-leds.rules` and
@@ -78,9 +82,9 @@ What is left, most useful first within each section.
 
 ## Simulated hardware
 
-- Modem: IPv4 only. The OS's own cellular profile has to be brought up by
-  hand; the profile that connects by itself is this project's, for the test
-  SIM. No PIN or unlock, no roaming, one bearer.
+- Modem: IPv4 only. No PIN or unlock, no roaming, one bearer. The APN the
+  pretend network hands out (`internet`) follows a comment in the OS's
+  `cellular` profile, not a real ModemManager.
 - GPIO port: the twelve CPU pins are there (`sim gpio`). Missing: the port's
   I2C, UART, SPI and PWM, the MCU pins M40 and M41, pull-ups.
 - Real USB devices from the PC (a Wi-Fi stick, a serial adapter) over
@@ -124,15 +128,14 @@ the order it would be noticed. The ideas are untried unless they say so.
   is flipctl's remote view (`panel none`). Buttons and touchpad are uinput
   devices (`sim/input`), not Flipper's driver; the motor needs a module of
   this project's own, since uinput refuses its `FF_CUSTOM` effects. The
-  driver's Headset and Software Buttons devices are not made. If the input
+  driver's Software Buttons device is not made. If the input
   daemon dies, flipctl keeps dead descriptors until the next `sim on`.
   Comes with the full MCU coupling.
 - The boot chain: `start --boot-menu` runs Flipper's boot menu and the
   device's OS Profiles menu can switch profile (through a stand-in for
-  `boot-profile`). The work stopped there, unreported: choosing with keys
-  in the menu and the switch from the device's own menu were not checked
-  again, and U-Boot, the installer (`flipperos-installer-initramfs`) and
-  the recovery image were not tried.
+  `boot-profile`); both were used on build 2538. U-Boot, the installer
+  (`flipperos-installer-initramfs`), the recovery image and
+  `boot-profile --image` were not tried.
 - Profiles: all five boot and were looked at on build 2511 (see the video
   output and Router entries above).
 - USB host ports: USB-A takes a pretend flash drive, serial adapter or
@@ -167,9 +170,8 @@ the order it would be noticed. The ideas are untried unless they say so.
   no CEC, no 4K timing, no hot-plug as the OS would see it on a cable. The
   NPU has nothing to stand in for it.
 - Sound hardware: the guest's sound has the codec's names and the jack can
-  be plugged (`sim jack`), but the work stopped unreported: nothing was
-  listened to afterwards, and the tunnel with `--audio-sink` and
-  `--audio-source` was not checked again. Still no ALSA card, so the
+  be plugged (`sim jack`), checked with recorded test tones only. Suspend
+  and resume with the sound units of build 2538 was not tried. Still no ALSA card, so the
   NAU8822 Bring-up app has nothing to talk to (`snd-dummy` or `snd-aloop`
   would at least give ALSA a card), no speaker switch, and the jack is not
   on the page.

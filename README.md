@@ -104,6 +104,10 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 
 Several instances can run side by side: `f1emu start -n second --build 2490`.
 
+Profiles are Basic (the default), Desktop-Computer, Router and TV-Media-Box.
+Builds from before the rename of December 2026 call the first two Minimal and
+Desktop and also have No-Graphics. Either name works on every build.
+
 ## Scripts and AI agents
 
 Every command takes `--json`: the result goes to stdout as JSON, everything
@@ -222,8 +226,9 @@ minutes, once.
   one's place on the bus and answers the Flipper's 5G Modem pages with
   made-up readings, per-antenna ones included. NetworkManager makes the data
   connection as on the device: it enables the modem, connects it with a gsm
-  profile (`cellular-test-network`, added in memory for the test SIM; the
-  OS's own `cellular-vodafone-uk` works too with `nmcli connection up`) and
+  profile (the OS's own `cellular` where it connects by itself, as in build
+  2538; on older builds `cellular-test-network`, added in memory for the test
+  SIM, and `cellular-vodafone-uk` works too with `nmcli connection up`) and
   puts the address, a last-choice default route and the DNS on `wwan0`.
   `sim/cell.sh` is only the operator at the far end; data really flows, by
   way of the Flipper's Ethernet. The radio switch and the SIM selector work,
@@ -247,7 +252,7 @@ minutes, once.
   `f1emu sim status` says whether it is powered, scanning or advertising.
   Nothing can be connected or paired, in either direction: an attempt fails
   or times out. The remote-view page does not show Bluetooth. Tried on
-  build 2511 only.
+  builds 2511 and 2538.
 - **Network LEDs and GPIO port:** with any simulator on, the guest has the
   device's four RGB LEDs (`/sys/class/leds/flipper-one:rgb:eth0`, `eth1`,
   `wifi`, `link`) from the kernel's own LED driver, with a pretend MCU
@@ -257,10 +262,12 @@ minutes, once.
   and `gpiomon` work as `user`. `f1emu sim gpio` lists the lines with what
   the guest drives, and `sim gpio GPIO_A3 1` puts a level on a pin from
   outside. Not there: the port's I2C, UART, SPI and PWM, the two MCU pins,
-  pull-ups. Tested on build 2511 only.
+  pull-ups. Tested on builds 2511 and 2538. From build 2538 on flipctl keeps
+  the LED brightness in the device's metadata partition; the emulator's is in
+  memory, so the setting lasts until the emulator stops.
 - **microSD card and M.2 SSD:** `f1emu start --sd 8G` puts an empty microSD
   card in the slot (`/dev/mmcblk0`), `--nvme 64G` an NVMe SSD in the M.2
-  slot (`/dev/nvme0n1`, behind a one-lane PCIe port). Each is a file of the
+  slot (`/dev/nvme0n1`; its link is one lane at 2.5 GT/s). Each is a file of the
   instance and stays in for later starts, with what was written to it,
   until `--sd none` or `--nvme none`; `f1emu status` shows them. They need
   two modules of the simulator set (the driver of QEMU's PCI bus and this
@@ -283,16 +290,19 @@ minutes, once.
   only: no real keyboard, mouse selection, input method or other browser.
 - **Sound and the 3.5 mm jack:** the guest's sound server gets the names
   the device's codec (NAU8822) has, which flipctl and the apps ask for by
-  name, and a two-channel microphone source: the built-in microphone left,
+  name. Newer builds (seen on 2538) have a Speaker, or Headphones while the
+  jack is in use, and separate built-in and headset microphones; older ones
+  have one output and one two-channel source, the built-in microphone left,
   a headset's right. `--audio-sink NAME` and `--audio-source NAME` choose
   which sink and source of the PC they are tunnelled to. `sim jack
   headphones` or `headset` plugs the jack, as switches of the driver's
-  `Flipper One Headset` input device (with any simulator on), and `sim jack
-  press a` presses a headset key. There is still no ALSA card and no codec
-  for the NAU8822 Bring-up app. The agent that wrote this stopped before
-  reporting what it had tested; checked afterwards on build 2511 only that
-  the jack commands run, the input device exists and `sim status` shows the
-  jack. Sound through the renamed ends was not listened to.
+  `Flipper One Headset` input device (with any simulator on; `Flipper One
+  NAU8822 flipper-one-headset-jack` where the kernel has the newer jack
+  driver, a name taken from its source), and `sim jack press a` presses a
+  headset key. There is still no ALSA card and no codec for the NAU8822
+  Bring-up app. Checked on builds 2511 and 2538 with a test tone from an
+  app, recorded on the PC in each jack state; not through real speakers or
+  a real microphone, and the headset's keys were not read back.
 - **Boot menu and profile switch:** `f1emu start --boot-menu` runs
   Flipper's own boot menu (downloaded with the build, 9 MB) in QEMU, drawn
   in the terminal; arrows and Enter choose a profile, and after its
@@ -302,9 +312,10 @@ minutes, once.
   device tree, so a stand-in hands the request to `f1emu`, which starts the
   instance again with that profile. Checked on build 2511: the menu booted
   its default (Desktop) untouched, and `boot-profile @Router` in the guest
-  brought the instance back as Router with its simulators. Not checked:
-  choosing in the menu with keys, the switch from the device's menu itself,
-  U-Boot, the installer and the recovery image.
+  brought the instance back as Router with its simulators. On build 2538 the
+  menu started Basic by itself and Desktop Computer by hand, and the
+  device's OS Profiles screen switched from Basic to Desktop Computer. Not
+  checked: U-Boot, the installer and the recovery image.
 - **Video output:** every instance has a screen, a keyboard and a pointer on
   its video port. `f1emu start --video`, `sim on video` or **Turn on** in the
   remote view loads the drivers for them. The picture is shown in the remote
@@ -313,7 +324,7 @@ minutes, once.
   `f1emu` makes KWin and Qt Quick paint in software, because the image's
   OpenGL without a graphics processor is too slow to use. TV-Media-Box
   shows Kodi after about 40 seconds, which needs OpenGL and so redraws only
-  every ten seconds or so. Minimal and Router show the text console with a
+  every ten seconds or so. Basic (Minimal) and Router show the text console with a
   login prompt (user, password user); kernel messages go to the twelfth
   console, Alt+F12. No-Graphics has the output switched off, as on the
   device. These settings are written to the instance's disk (`/etc`), the
@@ -378,6 +389,9 @@ the device's own Wi-Fi chip at its USB port, not for any Wi-Fi card.
 - The address you open is a small local proxy in front of the device's web
   page. It passes everything through and adds one script that redraws the
   256x144 panel at a whole multiple, so text stays even at any window size.
+  It refuses requests that come from other websites, and without a password
+  answers only to an address or `localhost`, not to a name from `/etc/hosts`.
+  The device's own port is on a random loopback address, new at every start.
 
 ## Limits
 
