@@ -63,7 +63,8 @@ machine.
 
 ![The device's menu, as saved by `f1emu screenshot`](docs/panel-menu.png)
 
-The menu's **Testing: flipctl2** entry swaps the device's interface, and with
+Build 2538's main menu no longer has it, but on older builds the
+**Testing: flipctl2** entry swaps the device's interface, and with
 it the page, for Flipper's test version, which has none of the above. To get
 back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl start flipctl'`.
 
@@ -76,8 +77,8 @@ back: `f1emu ssh --root -- 'systemctl stop fake-flipctl-node-server; systemctl s
 | `push` / `pull` | Copy files in and out (`push` defaults to `~/Files/`) |
 | `mount DIR [GUEST_DIR]` / `umount` | Show the device's `~/Files` (or another folder) as a folder on the PC |
 | `audio on\|off [--mic]` | Connect the guest's sound, and optionally the PC microphone, while it runs |
-| `apps list\|install\|run\|remove` | The device's App Manager from the terminal |
-| `apps add FILE` | Copy your own `.fap.AppImage` or `.fap.py` into the device's app list |
+| `apps list\|install\|run\|remove` | The device's App Manager from the terminal; `list` also shows which installed apps have an update |
+| `apps add FILE` | Copy your own `.fap.AppImage` or `.fap.py` into the device's app list; a script's runtime is installed with it if missing |
 | `sim on [wifi battery modem laptop video]` | Load pretend hardware (see below); `sim status` shows it |
 | `sim battery [LEVEL] [--speed N]`, `sim usb none\|charger\|device\|laptop` | Set the battery, how fast it empties and fills, and what is plugged into USB-C1 |
 | `sim modem --signal N --operator NAME --tech lte\|5gnr --radio on\|off --card physical\|esim` | Set what the 5G modem reports, its radio switch and which SIM it is on |
@@ -117,7 +118,10 @@ with exit code 1.
 - `f1emu screen` reads flipctl's own log and reports the name of the screen
   (`idle`, `menu`, `apps`), the last menu entry opened, the app in front and
   the status line. flipctl does not log the words it draws, so for those a
-  script still needs `screenshot`.
+  script still needs `screenshot`. To learn where it stands, `f1emu` sends
+  flipctl the release of a key that was not pressed. On a real device only
+  the log is read, and a screen left with `back` is reported until the next
+  key.
 - `f1emu wait screen` returns when the panel's picture changes, `wait screen
   menu` when that screen is shown, `wait app NAME` when the app is in front.
   Menus slide in over about a second; the picture changes at the first frame
